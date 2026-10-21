@@ -22,6 +22,7 @@ class system():
 
         if self.RANK == 0:
             self.CONFIG.STDOUT.write('Creating system...\n')
+            self.CONFIG.STDOUT.flush()
 
         self.DATA_FILE = None
         self.TRJ_FILE = None
@@ -122,24 +123,42 @@ class system():
 
         #Reaction graph object (see rxnGraph class)
         self.GRAPH = rxnGraph(self.CONFIG)
-        self.GRAPH2 = None #For secondary graphs when reading user reaction graph files
+        #Auxillary graph object to store user-provided reaction graph files
+        self.GRAPH2 = None
+        #Total, aggregated, all-ranks graph object
         self.ALL_RANKS_GRAPH = rxnGraph(self.CONFIG)
-        self.REACTANT_TO_PRINT = None
 
-        #Extraction statistical variables
-        self.RANK_CLUSTERS_TO_EXTRACT = self.CONFIG.config['CLUSTERS_TO_EXTRACT']
+        #Extraction variables --------------------------
+        #self.RANK_CLUSTERS_TO_EXTRACT = self.CONFIG.config['CLUSTERS_TO_EXTRACT'] #removed
+        #self.RANK_CLUSTERS_WRITTEN = 0 #removed
+        #Rxn-graph object defining the coordination state to target for extraction
+        self.REACTANT_TO_PRINT = None
+        #User-requested cluster extraction quota
         self.TOTAL_CLUSTERS_TO_EXTRACT = self.CONFIG.config['CLUSTERS_TO_EXTRACT']
-        self.RANK_CLUSTERS_WRITTEN = 0
-        self.TOTAL_CLUSTERS_WRITTEN = 0
-        self.REACTANTS_TO_WRITE_FOUND = 0
-        self.TOTAL_REACTANTS_TO_WRITE_FOUND = 0
+        #Across-rank cluster extraction count (self.TOTAL_CLUSTERS_EXTRACTED) and placeholder for count in previous frame (self.PREV_FRAME_TOTAL_CLUSTERS_EXTRACTED)
+        self.TOTAL_CLUSTERS_EXTRACTED = 0
+        self.PREV_FRAME_TOTAL_CLUSTERS_EXTRACTED = 0
+        #Number of reactant inner-shell coordination states found that have the potential to be extracted (rank-based and across-rank total)
+        self.RANK_REACTANTS_FOUND = 0
+        self.TOTAL_REACTANTS_FOUND = 0
+        #List of reactant indexes denoting valid, extractable clusters found that may potentially be extracted if the quota has not been reached
+        self.POTENTIAL_EXTRACTS = []
+        #This rank's currently extracting cluster index 
+        self.CLUSTER_INDEX = 0
+        #Cluster numbering label offset between ranks, e.g., Rank 0: self.TOTAL_CLUSTERS_EXTRACTED = 12 offset=0 (cluster_13,cluster_14,cluster_15), Rank1: self.TOTAL_CLUSTERS_EXTRACTED = 12 offset=3 (cluster_15,cluster_16,...), ...
+        self.CLUSTER_WRITE_OFFSET = 0
+        
+        # if (self.TOTAL_CLUSTERS_TO_EXTRACT > 0) and (self.TOTAL_CLUSTERS_TO_EXTRACT != -1):
+        #     for rank in range(self.RANK):
+        #         self.CLUSTER_WRITE_OFFSET += ((self.TOTAL_CLUSTERS_TO_EXTRACT // self.NP) + int((self.TOTAL_CLUSTERS_TO_EXTRACT % self.NP) >= rank+1))
+        #     self.RANK_CLUSTERS_TO_EXTRACT = (self.TOTAL_CLUSTERS_TO_EXTRACT // self.NP) + int((self.TOTAL_CLUSTERS_TO_EXTRACT % self.NP) >= self.RANK+1) #removed
+
+        #Writing/extraction coupling time constants (femtoseconds)
+        self.EXTRACTION_TIMESTEP = 20000 #timestep for extracting clusters
+        self.GRAPH_WRITE_TIMESTEP = 5000 #timestep for writing reaction graph
 
         #All atom gromacs indexes set for making .ndx files
         self.GMX_SYSTEM_INDEXES = None
-
-        #Writing timestep information fix
-        self.EXTRACTION_TIMESTEP = 20000 #timestep for writing clusters in femtoseconds
-        self.GRAPH_WRITE_TIMESTEP = 5000 #timestep for writing reaction graph in femtoseconds
         
         #Extraction failure statistics dict:
         self.EXTRACT_DROP_STATS = {
@@ -184,12 +203,6 @@ class system():
                 #Cluster hydrogen bonding is outside requested range: 
                 'WRITE_FAILED_OVER_HBOND_COUNT':('Exceeded h-bond count','The cluster to be extracted exceeds the requested h-bond range.'),
                 'WRITE_FAILED_UNDER_HBOND_COUNT':('Under h-bond count','The cluster to be extracted has too few h-bonds to meet the requested range.')}
-
-        self.CLUSTER_WRITE_OFFSET = 0
-        if (self.TOTAL_CLUSTERS_TO_EXTRACT > 0) and (self.TOTAL_CLUSTERS_TO_EXTRACT != -1):
-            for rank in range(self.RANK):
-                self.CLUSTER_WRITE_OFFSET += ((self.TOTAL_CLUSTERS_TO_EXTRACT // self.NP) + int((self.TOTAL_CLUSTERS_TO_EXTRACT % self.NP) >= rank+1))
-            self.RANK_CLUSTERS_TO_EXTRACT = (self.TOTAL_CLUSTERS_TO_EXTRACT // self.NP) + int((self.TOTAL_CLUSTERS_TO_EXTRACT % self.NP) >= self.RANK+1)
 
     #System inner class- molecule
 
@@ -373,11 +386,13 @@ class system():
                         raise configurationError(f"'{parameter_name}' ({PARAMETER}) length does not match atom type number parsed from file")
                     if self.RANK == 0:
                         self.CONFIG.STDOUT.write(f"'{parameter_name}' accepted\n")
+                        self.CONFIG.STDOUT.flush()
                 if optional_temp_param is not None:
                     if PARAMETER is not None:
                         if optional_temp_param == PARAMETER:
                             if self.RANK == 0:
                                 self.CONFIG.STDOUT.write(f"WARNING: redundant '{parameter_name}' provided, this parameter is option for this run style.\n")
+                                self.CONFIG.STDOUT.flush()
                         else:
                             raise configurationError(f"Optional '{parameter_name}' provided for GROMACS type system does not match that parsed from data file")
                     else:
@@ -401,6 +416,7 @@ class system():
                     if optional_temp_param is not None and optional_temp_param == PARAMETER:
                         if self.RANK == 0:
                             self.CONFIG.STDOUT.write(f"WARNING: redundant '{parameter_name}' provided, this parameter is option for this run style.\n")
+                            self.CONFIG.STDOUT.flush()
                     else:
                         residue_atomtype_lists_sorted = []
                         for residue,atom_type_list in PARAMETER.items():
@@ -426,12 +442,14 @@ class system():
                             if not mol_present:
                                 if self.RANK == 0:
                                     self.CONFIG.STDOUT.write(f"WARNING: '{parameter_name}' - '{residue}' is not used.\n")
+                                    self.CONFIG.STDOUT.flush()
                         #Check that for each molecule there is 1 residue type to describe its atoms
                         for molecule in self.MOLECULES:
                             if sorted(self.ATOMTYPES[molecule.atoms]) not in residue_atomtype_lists_sorted:
                                 raise configurationError(f"'{parameter_name}' is incomplete as provided, missing definition for {self.ATOMTYPES[molecule.atoms]}")
                     if self.RANK == 0:
                         self.CONFIG.STDOUT.write(f"'{parameter_name}' accepted\n")
+                        self.CONFIG.STDOUT.flush()
                 if optional_temp_param is not None and PARAMETER is None:
                     self.CONFIG.config[parameter_name] = optional_temp_param
             case 'REACTANT':
@@ -498,6 +516,7 @@ class system():
                         if not pair_found:
                             if self.RANK == 0:
                                 self.CONFIG.STDOUT.write(f"WARNING: atom pair interaction cutoff not found between residues '{residue1}' and '{residue2}'\n")
+                                self.CONFIG.STDOUT.flush()
             case 'CREATE_RXN_GRAPH':
                 if PARAMETER is None:
                     self.CONFIG.config[parameter_name] = False
@@ -513,7 +532,7 @@ class system():
                     raise mySystemError(f"Empty {parameter_name} given")
             case 'OUTPUT_TYPE':
                 if PARAMETER is None:
-                    if self.CONFIG.config['CLUSTERS_TO_EXTRACT'] == -1 or self.CONFIG.config['CLUSTERS_TO_EXTRACT'] > 0:
+                    if self.CONFIG.config['CLUSTERS_TO_EXTRACT'] is not None:
                         raise configurationError(f"No '{parameter_name}' style provided to extract clusters to")
                     return
                 check_param = PARAMETER
@@ -525,20 +544,19 @@ class system():
                 if check_param != '':
                     raise configurationError(f"Invalid input for '{parameter_name}': {PARAMETER}")
             case 'CLUSTERS_TO_EXTRACT':
-                if PARAMETER is None:
-                    self.CONFIG.config[parameter_name] = 0
                 if PARAMETER < -1:
                     raise configurationError(f"'{parameter_name}' outside valid range")
             case 'REACTANT_TO_PRINT':
                 if PARAMETER is None or PARAMETER == []:
-                    if self.CONFIG.config['CLUSTERS_TO_EXTRACT'] == -1 or self.CONFIG.config['CLUSTERS_TO_EXTRACT'] > 0:
+                    if self.CONFIG.configExists('CLUSTERS_TO_EXTRACT'):
                         if self.RANK == 0:
                             raise mySystemError('No reactant state to extract defined\n')
-                        self.CONFIG.config['CLUSTERS_TO_EXTRACT'] = 0
-                    return
-                if self.rankClustersExtracted():
-                    self.CONFIG.config[parameter_name] = None
-                    return
+                        exit()
+                else:
+                    if not self.CONFIG.configExists('CLUSTERS_TO_EXTRACT'):
+                        if self.RANK == 0:
+                            raise mySystemError(f"'CLUSTERS_TO_EXTRACT' is not defined\n")
+                        exit()
                 if len(PARAMETER) > self.CONFIG.config['REACTION_SHELLS']:
                     raise configurationError(f"Shell number in '{parameter_name}' exceeds the requested reactant shell number")
                 for _ in range(self.CONFIG.config['REACTION_SHELLS']-len(PARAMETER)):
@@ -578,6 +596,7 @@ class system():
                             raise configurationError(f"Non-'COARSEN_SOLVENT_RESIDUES' conserved residue encountered in '{parameter_name}' for '{residue}': '{conserve_residue}'")
                 if all_none:
                     self.CONFIG.STDOUT.write("WARNING: 'CONSERVE_COORDINATION' contains no coodination conservation instructions.\n")
+                    self.CONFIG.STDOUT.flush()
                     self.CONFIG.config[parameter_name] = None
             case 'COARSEN_SOLVENT_RESIDUES':
                 if PARAMETER is None or PARAMETER == []:
@@ -590,6 +609,7 @@ class system():
                     return
                 if self.CONFIG.configExists('CONSERVE_COORDINATION'):
                     self.CONFIG.STDOUT.write(f"WARNING: '{parameter_name}' cannot be used with 'CONSERVE_COORDINATION', clearing. To exclude specific solvent types, ensure these types do not appear in 'CONSERVE_COORDINATION'.\n")
+                    self.CONFIG.STDOUT.flush()
                     self.CONFIG.config[parameter_name] = None
                     return
                 for residue in PARAMETER:
@@ -687,14 +707,14 @@ class system():
                         raise configurationError(f"QCHEM output was requested but no '{parameter_name}' was given")
                     return
                 if isinstance(PARAMETER,dict):
-                    user_atom_types = self.CONFIG.config['ATOM_TYPE_LIST']
-                    check_atom_types = sorted(list(PARAMETER.keys()))
-                    if sorted(user_atom_types) != check_atom_types:
-                        raise mySystemError(f"'{parameter_name}' is not complete. System atom type list is: {user_atom_types}")
-                    element_symbol_basis_dict = {}
+                    user_atom_types = set(self.CONFIG.config['ATOM_TYPE_LIST'])
+                    check_atom_types = set(PARAMETER.keys())
+                    if not (check_atom_types <= user_atom_types):
+                        raise mySystemError(f"'{parameter_name}' contains invalid atom types: {', '.join(list(check_atom_types-user_atom_types))}")
+                    element_symbol_basis_dict = {self.getElementSymbol(atom_type):'sto-3g' for atom_type in self.CONFIG.config['ATOM_TYPE_LIST']}
                     for atom_type,basis in PARAMETER.items():
                         element = self.getElementSymbol(atom_type)
-                        if element not in element_symbol_basis_dict:
+                        if element_symbol_basis_dict[element] == 'sto-3g':
                             element_symbol_basis_dict[element] = basis
                             continue
                         if element_symbol_basis_dict[element] != basis:
@@ -704,18 +724,18 @@ class system():
                 if PARAMETER is None:
                     return
                 if isinstance(PARAMETER,dict):
-                    user_atom_types = self.CONFIG.config['ATOM_TYPE_LIST']
-                    check_atom_types = sorted(list(PARAMETER.keys()))
-                    if sorted(user_atom_types) != check_atom_types:
-                        raise mySystemError(f"'{parameter_name}' is not complete. System atom type list is: {user_atom_types}")
-                    element_symbol_basis_dict = {}
-                    for atom_type,basis2 in PARAMETER.items():
+                    user_atom_types = set(self.CONFIG.config['ATOM_TYPE_LIST'])
+                    check_atom_types = set(PARAMETER.keys())
+                    if not (check_atom_types <= user_atom_types):
+                        raise mySystemError(f"'{parameter_name}' contains invalid atom types: {', '.join(list(check_atom_types-user_atom_types))}")
+                    element_symbol_basis_dict = {self.getElementSymbol(atom_type):'sto-3g' for atom_type in self.CONFIG.config['ATOM_TYPE_LIST']}
+                    for atom_type,basis in PARAMETER.items():
                         element = self.getElementSymbol(atom_type)
-                        if element not in element_symbol_basis_dict:
-                            element_symbol_basis_dict[element] = basis2
+                        if element_symbol_basis_dict[element] == 'sto-3g':
+                            element_symbol_basis_dict[element] = basis
                             continue
-                        if element_symbol_basis_dict[element] != basis2:
-                            raise mySystemError(f"Auxillary basis set mismatch found for atom type '{atom_type}', element '{element}'. Multiple aux basis sets for single elements (BASIS2 MIXED) are not supported. If this atom type naming does not represent this element, please rename the atom type")
+                        if element_symbol_basis_dict[element] != basis:
+                            raise mySystemError(f"Basis set mismatch found for atom type '{atom_type}', element '{element}'. Multiple basis sets for single elements (BASIS MIXED) are not supported. If this atom type naming does not represent this element, please rename the atom type")
                     self.CONFIG.config[parameter_name] = element_symbol_basis_dict
             case 'QC_PSEUDO':
                 if PARAMETER is None:
@@ -731,17 +751,16 @@ class system():
                         continue
                     if element_symbol_basis_dict[element] != pseudo:
                         raise mySystemError(f"Pseudopotential mismatch found for atom type '{atom_type}', element '{element}'. Multiple pseudopotentials may not be assigned to a single element. If this atom type naming does not represent this element, please rename the atom type")
-                
-                if isinstance(self.CONFIG.config['QC_BASIS'],str):
-                    self.CONFIG.config['QC_BASIS'] = {atom_type:self.CONFIG.config['QC_BASIS'] for atom_type in self.CONFIG.config['ATOM_TYPE_LIST']}
-                    for atom_type,pseudo in self.CONFIG.config['QC_PSEUDO'].items():
-                        self.CONFIG.config['QC_BASIS'][atom_type] = pseudo
-                if isinstance(self.CONFIG.config['QC_BASIS2'],str):
-                    self.CONFIG.config['QC_BASIS2'] = {atom_type:self.CONFIG.config['QC_BASIS2'] for atom_type in self.CONFIG.config['ATOM_TYPE_LIST']}
-                    for atom_type,pseudo in self.CONFIG.config['QC_PSEUDO'].items():
-                        self.CONFIG.config['QC_BASIS2'][atom_type] = pseudo
-
                 self.CONFIG.config[parameter_name] = element_symbol_basis_dict
+
+                if isinstance(self.CONFIG.config['QC_BASIS'],str):
+                    self.CONFIG.config['QC_BASIS'] = {self.getElementSymbol(atom_type):self.CONFIG.config['QC_BASIS'] for atom_type in self.CONFIG.config['ATOM_TYPE_LIST']}
+                if isinstance(self.CONFIG.config['QC_BASIS2'],str):
+                    self.CONFIG.config['QC_BASIS2'] = {self.getElementSymbol(atom_type):self.CONFIG.config['QC_BASIS2'] for atom_type in self.CONFIG.config['ATOM_TYPE_LIST']}
+                
+                for atom_type,pseudo in self.CONFIG.config['QC_PSEUDO'].items():
+                    self.CONFIG.config['QC_BASIS'][atom_type] = pseudo
+                    self.CONFIG.config['QC_BASIS2'][atom_type] = pseudo
             case 'QC_METHOD':
                 if PARAMETER is None:
                     if self.CONFIG.configExists('OUTPUT_TYPE') and 'QCHEM' in self.CONFIG.config['OUTPUT_TYPE']:
@@ -970,6 +989,7 @@ class system():
                 self.boxZ[index-1] = int(self.line[9])
             else:
                 self.CONFIG.STDOUT.write("Data file does not use 'full' atom style- using default parsing method. This may result in errors.\n")
+                self.CONFIG.STDOUT.flush()
 
                 index = int(self.line[0])
                 for data in range(dataCount):
@@ -1000,6 +1020,7 @@ class system():
 
         if self.RANK == 0:
             self.CONFIG.STDOUT.write("Data File Parsed\n")
+            self.CONFIG.STDOUT.flush()
 
         self.calculateLocalPeakMemUse()
 
@@ -1058,6 +1079,7 @@ class system():
                 self.line = self.DATA_FILE.readline()
             else:
                 self.CONFIG.STDOUT.write('Unable to parse "Bonds" section as written.\n')
+                self.CONFIG.STDOUT.flush()
                 break
 
         #Create empty MOLECULE array, this allows for quick indexing using the molecule indexs contained in CONNECTIVITY
@@ -1174,6 +1196,7 @@ class system():
 
         if self.RANK == 0:
             self.CONFIG.STDOUT.write("Data File Parsed\n")
+            self.CONFIG.STDOUT.flush()
 
         self.calculateLocalPeakMemUse()
 
@@ -1237,6 +1260,7 @@ class system():
         
         if np.any(self.CONNECTIVITY == -1):
             self.CONFIG.STDOUT.write('ERROR: Incomplete connectivity array provided to createMolecules()\n')
+            self.CONFIG.STDOUT.flush()
             return
         else:
             self.NUM_MOLECULES = np.unique(self.CONNECTIVITY).size
@@ -1400,11 +1424,7 @@ class system():
     def wrapMoleculesWrapperLAMMPS(self):
         
         if self.NP == 1: #Operating serially
-            
-            #self.CONFIG.STDOUT.write(f'RANK {self.RANK}: calling wrapMoleculesLAMMPS(self.MOLECULES[{startIndex}:{stopIndex}])\n')
-
             all_x_index,all_x_change,all_y_index,all_y_change,all_z_index,all_z_change = self.wrapMoleculesLAMMPS(0,self.NUM_MOLECULES)
-
         else:
             start,stop = self.splitIndexes(self.NUM_MOLECULES,self.NP)
 
@@ -1489,16 +1509,17 @@ class system():
 
         self.calculateLocalPeakMemUse()
 
-    def rankClustersExtracted(self):
-        return (self.RANK_CLUSTERS_WRITTEN >= self.RANK_CLUSTERS_TO_EXTRACT) and (self.RANK_CLUSTERS_TO_EXTRACT != -1)
+    def getClusterQuota(self):
+        #returns 0 or None (Falsey) if cluster quota is met or not set, otherwise returns positive interger or -1 (True-y) if the quota has not been met or is infinite
+        return (self.TOTAL_CLUSTERS_TO_EXTRACT - self.TOTAL_CLUSTERS_EXTRACTED) if (self.TOTAL_CLUSTERS_TO_EXTRACT != -1 and self.TOTAL_CLUSTERS_TO_EXTRACT is not None) else (-1 if self.TOTAL_CLUSTERS_TO_EXTRACT == -1 else None)
 
-    def allRankClustersExtracted(self):
-        return (self.TOTAL_CLUSTERS_WRITTEN >= self.TOTAL_CLUSTERS_TO_EXTRACT) and (self.TOTAL_CLUSTERS_TO_EXTRACT != -1)
+    def gatherClusterExtractionMeta(self):
+        self.PREV_FRAME_TOTAL_CLUSTERS_EXTRACTED = self.TOTAL_CLUSTERS_EXTRACTED
+        rank_quota = len(self.POTENTIAL_EXTRACTS) #Calculate this rank's number of potential cluster extractions
 
-    def gatherClusterExtractionStats(self):                                                                                                    
         #Creates send and recieve buffer space on each process for the cluster extraction counts, distributes the counts, and updates the total clusters written from the sum of the counts
-        sendcount = np.int32([self.RANK_CLUSTERS_WRITTEN, 
-                              self.REACTANTS_TO_WRITE_FOUND, 
+        send_counts = np.int32([rank_quota, 
+                              self.RANK_REACTANTS_FOUND, 
                               self.EXTRACT_DROP_STATS['WRITE_FAILED_OVER_EXTRACT_FREQ'], 
                               self.EXTRACT_DROP_STATS['WRITE_FAILED_INNER_EXCLUDE_RES'], 
                               self.EXTRACT_DROP_STATS['WRITE_FAILED_INNER_NONCONSERVE'], 
@@ -1507,19 +1528,33 @@ class system():
                               self.EXTRACT_DROP_STATS['WRITE_FAILED_SECONDOUTER_UNDERCOORD'],
                               self.EXTRACT_DROP_STATS['WRITE_FAILED_OVER_HBOND_COUNT'],
                               self.EXTRACT_DROP_STATS['WRITE_FAILED_UNDER_HBOND_COUNT']]) #Number of clusters extracted as a 32-bit integer
-        send_stat_num = sendcount.size
-        all_counts = np.empty(self.NP*send_stat_num,dtype=np.int32) #Numpy array initialized to hold the 32-bit int cluster count from each process (only on RANK ==0)
-        self.COMM.Allgather([sendcount,MPI.INT],[all_counts,MPI.INT]) #Gather the cluster counts from each process and store them in all_counts, this is a synchronous process
-        self.TOTAL_CLUSTERS_WRITTEN = sum(all_counts[::send_stat_num]) #Total clusters extracted = sum of all individual extraction counts
-        self.TOTAL_REACTANTS_TO_WRITE_FOUND = sum(all_counts[1::send_stat_num])
-        self.EXTRACT_DROP_STATS['TOTAL_WRITE_FAILED_OVER_EXTRACT_FREQ'] = sum(all_counts[2::send_stat_num])
-        self.EXTRACT_DROP_STATS['TOTAL_WRITE_FAILED_INNER_EXCLUDE_RES'] = sum(all_counts[3::send_stat_num])
-        self.EXTRACT_DROP_STATS['TOTAL_WRITE_FAILED_INNER_NONCONSERVE'] = sum(all_counts[4::send_stat_num])
-        self.EXTRACT_DROP_STATS['TOTAL_WRITE_FAILED_FIRSTOUTER_NONCONSERVE'] = sum(all_counts[5::send_stat_num])
-        self.EXTRACT_DROP_STATS['TOTAL_WRITE_FAILED_FIRSTOUTER_NONSOLVENT'] = sum(all_counts[6::send_stat_num])
-        self.EXTRACT_DROP_STATS['TOTAL_WRITE_FAILED_SECONDOUTER_UNDERCOORD'] = sum(all_counts[7::send_stat_num])
-        self.EXTRACT_DROP_STATS['TOTAL_WRITE_FAILED_OVER_HBOND_COUNT'] = sum(all_counts[8::send_stat_num])
-        self.EXTRACT_DROP_STATS['TOTAL_WRITE_FAILED_UNDER_HBOND_COUNT'] = sum(all_counts[9::send_stat_num])
+        
+        send_num = send_counts.size
+        receive_counts = np.empty(self.NP*send_num,dtype=np.int32) #Numpy array initialized to hold the 32-bit int cluster count from each process (only on RANK ==0)
+        self.COMM.Allgather([send_counts,MPI.INT],[receive_counts,MPI.INT]) #Gather the cluster counts from each process and store them in receive_counts, this is a synchronous process
+        
+        all_rank_quota = receive_counts[::send_num] #Total potential cluster extractions as list of all individual potential extraction counts
+        
+        self.TOTAL_REACTANTS_FOUND = sum(receive_counts[1::send_num])
+        self.EXTRACT_DROP_STATS['TOTAL_WRITE_FAILED_OVER_EXTRACT_FREQ'] = sum(receive_counts[2::send_num])
+        self.EXTRACT_DROP_STATS['TOTAL_WRITE_FAILED_INNER_EXCLUDE_RES'] = sum(receive_counts[3::send_num])
+        self.EXTRACT_DROP_STATS['TOTAL_WRITE_FAILED_INNER_NONCONSERVE'] = sum(receive_counts[4::send_num])
+        self.EXTRACT_DROP_STATS['TOTAL_WRITE_FAILED_FIRSTOUTER_NONCONSERVE'] = sum(receive_counts[5::send_num])
+        self.EXTRACT_DROP_STATS['TOTAL_WRITE_FAILED_FIRSTOUTER_NONSOLVENT'] = sum(receive_counts[6::send_num])
+        self.EXTRACT_DROP_STATS['TOTAL_WRITE_FAILED_SECONDOUTER_UNDERCOORD'] = sum(receive_counts[7::send_num])
+        self.EXTRACT_DROP_STATS['TOTAL_WRITE_FAILED_OVER_HBOND_COUNT'] = sum(receive_counts[8::send_num])
+        self.EXTRACT_DROP_STATS['TOTAL_WRITE_FAILED_UNDER_HBOND_COUNT'] = sum(receive_counts[9::send_num])
+
+        #Update rank cluster quota based on total quota and the number of clusters other ranks request to extract
+        total_quota = self.getClusterQuota()
+        all_rank_quota_sum = sum(all_rank_quota) #How many clusters have been found to extract
+        self.CLUSTER_WRITE_OFFSET = sum(all_rank_quota[:self.RANK]) #Number of clusters previous ranks are extracting
+        if total_quota != -1 and all_rank_quota_sum > total_quota: #If the quota is not infinite and all_rank_quota_sum exceeds the remanining quota begin truncating
+            alloted_rank_quota = max(total_quota - self.CLUSTER_WRITE_OFFSET,0) #Determine what this ranks quota is based on total quota and the quota's of previous ranks (0 if quota reached)
+            self.POTENTIAL_EXTRACTIONS = self.POTENTIAL_EXTRACTIONS[:min(rank_quota,alloted_rank_quota)] #Truncate potential cluster extraction list if quota is fully/partially reached
+            all_rank_quota_sum = total_quota
+
+        self.TOTAL_CLUSTERS_EXTRACTED += all_rank_quota_sum #Add the sum of the rank cluster quotas to the total extracted count (this number may be truncted from above, if so the total extracted count meets the quota)
 
     def makeElementSymbolList(self):
         if not self.CONFIG.configExists('OUTPUT_TYPE') or ('XYZ' not in self.CONFIG.config['OUTPUT_TYPE'] and 'QCHEM' not in self.CONFIG.config['OUTPUT_TYPE']): #If no output file that uses element symbol labeling is requested simply use user atom type labels
@@ -1532,54 +1567,32 @@ class system():
         atomtypes = np.unique(self.ATOMTYPES)
         type_indexes = [self.ATOMTYPES == type for type in atomtypes]
         for type,indexes in zip(atomtypes,type_indexes):
-            if type in self.ELEMENTS:
-                self.ELEMENTSYMBOLS[indexes] = type
-                continue
-            if len(type) == 1:
-                raise mySystemError(f"Unable to convert atom-type to element symbol: '{type}'. Please provide 'ATOM_TYPE_LIST'")
-            if type[:2] in self.ELEMENTS:
-                self.ELEMENTSYMBOLS[indexes] = type[:2]
-                continue
-            if type[:1] in self.ELEMENTS:
-                self.ELEMENTSYMBOLS[indexes] = type[:1]
-                continue
+            element = self.getElementSymbol(str(type))
+            self.ELEMENTSYMBOLS[indexes] = element
 
-            type_as_string = type.item()
-            if type_as_string[1].isupper():
-                type_as_string[1] = type_as_string[1].lower()
-                if type_as_string[:2] in self.ELEMENTS:
-                    self.ELEMENTSYMBOLS[indexes] = type_as_string[:2]
-                    continue
-
-            raise mySystemError(f"Unable to convert atom-type to element symbol: '{type}'")
-                                                                                                               
     def getElementSymbol(self,atom_type:str):
         if atom_type in self.ELEMENTS:
             return atom_type
         if len(atom_type) == 1:
-            raise mySystemError(f"Unable to convert atom-type to element symbol: '{atom_type}'")
+            raise mySystemError(f"Unable to convert atom-type to element symbol: '{atom_type}'. Please provide 'ATOM_TYPE_LIST'")
         if atom_type[:2] in self.ELEMENTS:
             return atom_type[:2]
         if atom_type[:1] in self.ELEMENTS:
             return atom_type[:1]
-        raise mySystemError(f"Unable to convert atom-type to element symbol: '{atom_type}'")
+        type_as_string = str(atom_type)
+        type_as_string = "".join([type_as_string[0].upper(),type_as_string[1].lower()])
+        if type_as_string in self.ELEMENTS:
+            return type_as_string
+        raise mySystemError(f"Unable to convert atom-type to element symbol: '{atom_type}'. Please provide 'ATOM_TYPE_LIST'")
+
+    def getClusterOutputFile(self,extension):
+        return open(f"./{self.CONFIG.config['WRITE_DIRECTORY']}/{self.CONFIG.config['RUN_NAME']}/{self.CONFIG.config['RUN_NAME']}_{self.PREV_FRAME_TOTAL_CLUSTERS_EXTRACTED+self.CLUSTER_WRITE_OFFSET+self.CLUSTER_INDEX+1}.{extension}", "w")
 
     def extractReactantClusters(self):                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      
-
-        if self.rankClustersExtracted():
-            return
         
-        for reactant_index in self.REACTANTS:
-
-            if self.rankClustersExtracted():
-                break
+        for self.CLUSTER_INDEX, reactant_index in enumerate(self.POTENTIAL_EXTRACTS):
 
             reactant = self.MOLECULES[reactant_index]
-
-            if reactant.extract_shells is None:
-                continue
-
-            self.RANK_CLUSTERS_WRITTEN += 1
 
             if self.CONFIG.config['DEBUG']:
                 self.debugCoordinationShells(reactant)
@@ -1600,7 +1613,7 @@ class system():
 
     def extractClusterXYZFormat(self,reactant:molecule):
 
-        outfile = open('./' + self.CONFIG.config['WRITE_DIRECTORY'] + '/' + self.CONFIG.config['RUN_NAME'] + '/' + self.CONFIG.config['RUN_NAME'] + "_" + str(self.RANK_CLUSTERS_WRITTEN+self.CLUSTER_WRITE_OFFSET) + ".xyz", "w")
+        outfile = self.getClusterOutputFile('xyz')
 
         #----------------write header---------------------------------------------------------
 
@@ -1636,7 +1649,7 @@ class system():
         #Determine atomic dielectric embedding functions within cluster
         self.reactantClusterDielectric(reactant)
 
-        outfile = open('./' + self.CONFIG.config['WRITE_DIRECTORY'] + '/' + self.CONFIG.config['RUN_NAME'] + '/' + self.CONFIG.config['RUN_NAME'] + "_" + str(self.RANK_CLUSTERS_WRITTEN+self.CLUSTER_WRITE_OFFSET) + ".in", "w")
+        outfile = self.getClusterOutputFile('in')
 
         #----------------write header---------------------------------------------------------
         
@@ -1734,13 +1747,7 @@ class system():
 
     def extractClusterGroFormat(self,reactant:molecule):
 
-        outfile = open(f"./{self.CONFIG.config['WRITE_DIRECTORY']}/{self.CONFIG.config['RUN_NAME']}/{self.CONFIG.config['RUN_NAME']}_{self.RANK_CLUSTERS_WRITTEN+self.CLUSTER_WRITE_OFFSET}.gro", "w")
-
-        #***********
-        # hbondfile = open(f"./{self.CONFIG.config['WRITE_DIRECTORY']}/{self.CONFIG.config['RUN_NAME']}/edges.txt", "w")
-        # order_vs_index_atoms = []
-        # order_vs_index_mols = []
-        #***********
+        outfile = self.getClusterOutputFile('gro')
 
         header = self.clusterFileHeader(reactant)
 
@@ -1749,15 +1756,7 @@ class system():
         res_num = 1
         atom_num = 0
 
-        #**************
-        # order_vs_index_mols.append(reactant.index)
-        #****************
-
         for atom_index in reactant.atoms:
-
-            #*******
-            # order_vs_index_atoms.append(atom_index)
-            #*******
 
             if atom_num == 99999: #.gro files are 1 indexed and wrap elements when they reach the highest value their line container allows, e.g. 99999 for container length of 5  
                 atom_num = 0
@@ -1779,15 +1778,7 @@ class system():
             else:
                 res_num += 1
 
-            #************
-            # order_vs_index_mols.append(molecule_index)
-            #***********
-
             for atom_index in self.MOLECULES[molecule_index].atoms:
-
-                #*******
-                # order_vs_index_atoms.append(atom_index)
-                #*******
 
                 relativeX, relativeY, relativeZ = self.pbcDistance(self.X[atom_index],refX,self.Y[atom_index],refY,self.Z[atom_index],refZ,returnComponents=True)
                 X = refX + relativeX
@@ -1805,21 +1796,6 @@ class system():
         write += f'{(self.boxLengthX/10):10.5f}{(self.boxLengthY/10):10.5f}{(self.boxLengthZ/10):10.5f}\n'
 
         header += f'{atom_num}\n'
-
-        #*************
-        # if (reactant.index == 748 and current_molecule_index == 2708) or (reactant.index == 748 and current_molecule_index == 874):
-        #     pass
-
-        # hbond_write = 'i mol_id_i j mol_id_j    //     mol_i_index i_index mol_j_index j_index\n'
-        # total_extract_shells = {reactant.index} | reactant.extract_shells
-        # for molecule_index in total_extract_shells:
-        #     molecule = self.MOLECULES[molecule_index]
-        #     for donor_atom_index,acceptor_list in molecule.atom_hbond_donation_atoms.items():
-        #         for acceptor_mol_atom_tuple in acceptor_list:
-        #             if acceptor_mol_atom_tuple[0] in total_extract_shells:
-        #                 hbond_write += f'{order_vs_index_atoms.index(donor_atom_index)} {order_vs_index_mols.index(molecule_index)+1}  {order_vs_index_atoms.index(acceptor_mol_atom_tuple[1])} {order_vs_index_mols.index(acceptor_mol_atom_tuple[0])+1}\t\t{molecule_index} {donor_atom_index} {acceptor_mol_atom_tuple[0]} {acceptor_mol_atom_tuple[1]}\n'
-        # hbondfile.write(hbond_write)
-        #*************
 
         outfile.write(f'{header}{write}')
         self.calculateLocalPeakMemUse()
@@ -1911,6 +1887,7 @@ class system():
                                                     hBondConnectivity[ONF][H] = 1
 
         self.CONFIG.STDOUT.write("H-Bond Connectivity Analysis Complete\n")
+        self.CONFIG.STDOUT.flush()
 
     def readFrameLAMMPSOld(self):
 
@@ -2290,7 +2267,7 @@ class system():
 
     def reactantGraph(self):
 
-        making_rxn_graph = self.CONFIG.config['CREATE_RXN_GRAPH']
+        self.POTENTIAL_EXTRACTIONS = []
 
         for reactant_index in self.REACTANTS: #For each cluster...
 
@@ -2303,7 +2280,7 @@ class system():
 
             time_to_extract = False
             extractable_cluster = False
-            finished_extracting = self.rankClustersExtracted() #Total extracted cluster number (across ranks) equals 'CLUSTERS_TO_EXTRACT'
+            quota = self.getClusterQuota() #How many more clusters need to be extracted?
             all_atoms_need_coordination = ('QCHEM' in self.CONFIG.config['OUTPUT_TYPE']) if self.CONFIG.configExists('OUTPUT_TYPE') else False #For each molecule added to the cluster, must determine its coordination enviornment as well (for dielectic)
 
             reactant.buildTotalShells()
@@ -2350,10 +2327,10 @@ class system():
                             LAST_SHELL_LIGANDS = set(shell_list[ligand_mask]) or None
                             
                             #If the cluster quota has not been reached check for new extractable clusters
-                            if not finished_extracting:
+                            if quota:
                                 extractable_cluster = (reactant.current == self.REACTANT_TO_PRINT)
                                 if extractable_cluster:
-                                    self.REACTANTS_TO_WRITE_FOUND += 1
+                                    self.RANK_REACTANTS_FOUND += 1
                                     time_to_extract = self.updateReactantExtractClock(reactant)
                                 else:
                                     self.updateReactantExtractClock(reactant,zero=True)
@@ -2366,9 +2343,9 @@ class system():
                                 else:
                                     self.EXTRACT_DROP_STATS['WRITE_FAILED_OVER_EXTRACT_FREQ'] += 1
                                 
-                                if EXTRACT_SHELL is None and making_rxn_graph: #If extraction fails at this step but a rxn graph is being made, reduce the coordination find request to only the last shell ligands 
+                                if EXTRACT_SHELL is None and self.CONFIG.config['CREATE_RXN_GRAPH']: #If extraction fails at this step but a rxn graph is being made, reduce the coordination find request to only the last shell ligands 
                                     FIND_COORDINATION = LAST_SHELL_LIGANDS
-                            elif making_rxn_graph:
+                            elif self.CONFIG.config['CREATE_RXN_GRAPH']:
                                 FIND_COORDINATION = LAST_SHELL_LIGANDS
                             else:
                                 FIND_COORDINATION = None
@@ -2382,11 +2359,12 @@ class system():
                                 LIGAND_FIRST_SHELL = {mol for ligand in LAST_SHELL_LIGANDS for mol in self.MOLECULES[ligand].solvation_shells[0]} - INNER_SHELLS
                                 REM_OUTER_SHELL = SHELL - LIGAND_FIRST_SHELL
 
-                                if making_rxn_graph:
+                                if self.CONFIG.config['CREATE_RXN_GRAPH']:
                                     self.calculateOuterCoordination(reactant,LIGAND_FIRST_SHELL)
-                                    self.countClusterWaterHBonds(reactant,extract_cluster=False,ligand_outer_shells=LIGAND_FIRST_SHELL)
+                                    if self.CONFIG.configExists('HBOND_TARGET'):
+                                        self.countClusterWaterHBonds(reactant,extract_cluster=False,ligand_outer_shells=LIGAND_FIRST_SHELL)
 
-                            if not (extractable_cluster and time_to_extract and not finished_extracting and EXTRACT_SHELL is not None):
+                            if not (extractable_cluster and time_to_extract and quota and EXTRACT_SHELL is not None):
                                 CONTINUE = False
 
                             if EXTRACT_SHELL is not None:
@@ -2441,17 +2419,17 @@ class system():
                     match outer_shell_num:
                         case 0: #The shell # is now equal to that requested --> determine reactant coordination
                             self.calculateCoordination(reactant)
-                            if not finished_extracting:
+                            if quota:
                                 extractable_cluster = (reactant.coordination == self.CONFIG.config['REACTANT_TO_PRINT']) #self.REACTANT_TO_PRINT)
                                 if extractable_cluster:
-                                    self.REACTANTS_TO_WRITE_FOUND += 1
+                                    self.RANK_REACTANTS_FOUND += 1
                                     time_to_extract = self.updateReactantExtractClock(reactant)
                                 else:
                                     self.updateReactantExtractClock(reactant,zero=True)
                             else:
                                 extractable_cluster = False
 
-                            if not (extractable_cluster and all_atoms_need_coordination and time_to_extract and not finished_extracting):
+                            if not (extractable_cluster and all_atoms_need_coordination and time_to_extract and quota):
                                 CONTINUE = False
 
                             if extractable_cluster:
@@ -2469,8 +2447,8 @@ class system():
             #Filter clusters that obey H-Bonding statistics
             if reactant.extract_shells is not None:
                 #reactant.extract_shells.update(set(mol_list_view))
-                self.countClusterWaterHBonds(reactant,extract_cluster=True)
                 if self.CONFIG.configExists('HBOND_TARGET'):
+                    self.countClusterWaterHBonds(reactant,extract_cluster=True)
                     hbonds_dev = reactant.extract_shells_hbonds - self.CONFIG.config['HBOND_TARGET']
                     if abs(hbonds_dev) > self.CONFIG.config['HBOND_DEV']:
                         if hbonds_dev > 0:
@@ -2490,6 +2468,8 @@ class system():
                         self.updateReactantExtractClock(reactant,zero=True)
                         reactant.extract_shells = None
                         return None
+                
+                self.POTENTIAL_EXTRACTS.append(reactant_index)
 
         self.calculateLocalPeakMemUse()
 
@@ -2534,6 +2514,7 @@ class system():
                 hbond_count += sum(acceptor_mol_atom_tuple[0] in total_extract_shells for acceptor_set in molecule.atom_hbond_donation_atoms.values() for acceptor_mol_atom_tuple in acceptor_set)
                 #hbond_count += len(molecule.atom_hbond_donation_atoms & (reactant.extract_shells | reactant.index))
         else:
+            raise mySystemError('Feature not developed yet')
             total_shell = {reactant.index} | {molecule_index for shell in reactant.solvation_shells[:self.CONFIG.config['REACTION_SHELLS']] + [ligand_outer_shells] for molecule_index in shell}
             for molecule_index in total_shell:
                 molecule = self.MOLECULES[molecule_index]
@@ -2687,6 +2668,7 @@ class system():
         
         if shell_key not in ('inner','ligand_first','ligand_second','outer'):
             self.CONFIG.STDOUT.write('WARNING: Calling createExtractableCluster() with invalid shell_key\n')
+            self.CONFIG.STDOUT.flush()
             return
 
         if reactant.extract_shells is None:
@@ -2970,20 +2952,14 @@ class system():
             if sorted(line1) != sorted(line2):
                 unexpected = 1
 
-            # while line1 and line2:
-                
-            #     if line1 != line2:
-            #         unexpected = 1
-
-            #     line1 = self.graphOut.readline()
-            #     line2 = compare.readline()
-
             if unexpected:
                 if self.RANK == 0:
                     self.CONFIG.STDOUT.write("UNEXPECTED OUTPUT ENCOUNTERED\n")
+                    self.CONFIG.STDOUT.flush()
             else:
                 if self.RANK == 0:
                     self.CONFIG.STDOUT.write("NO PROBLEMS ENCOUNTERED\n")
+                    self.CONFIG.STDOUT.flush()
 
     def initLAMMPS(self):
 
@@ -3011,6 +2987,7 @@ class system():
 
         if not self.CONFIG.configExists('TOPOLOGY_FILE_PATH'):
             self.CONFIG.STDOUT.write('WARNING: Bond parsing attempted without TOPOLOGY_FILE_PATH\n')
+            self.CONFIG.STDOUT.flush()
             return
 
         # 1. Parse the entire .top file to get molecule definitions
@@ -3071,28 +3048,34 @@ class system():
 
                 if len(mol_def['masses']) != len(mol.atoms):
                     self.CONFIG.STDOUT.write('Warning: .top mass format does not match .gro format\n')
+                    self.CONFIG.STDOUT.flush()
                 else:
                     for mass in range(len(mol_def['masses'])):
                         new_masses[mol.atoms[mass]] = mol_def['masses'][mass]
             else:
                 self.CONFIG.STDOUT.write('Warning: Unrecognized .top molecule definition encountered\n')
+                self.CONFIG.STDOUT.flush()
 
         # 3. Add bonds and masses to the MDAnalysis Universe
         if not system_bonds:
             if self.RANK == 0:
                 self.CONFIG.STDOUT.write('Warning: No bonds found or added.. check .top or .gro\n')
+                self.CONFIG.STDOUT.flush()
         else:
             self.UNIVERSE.add_bonds(system_bonds)
             if self.RANK == 0:
                 self.CONFIG.STDOUT.write(f"Successfully added {len(system_bonds)} bonds to system from {self.CONFIG.config['TOPOLOGY_FILE_PATH']}\n")
+                self.CONFIG.STDOUT.flush()
         
         if not np.all(new_masses):
             if self.RANK ==0:
                 self.CONFIG.STDOUT.write('Warning: Some atoms have zero mass\n')
+                self.CONFIG.STDOUT.flush()
         else:
             self.UNIVERSE.atoms.masses = new_masses
             if self.RANK == 0:
                 self.CONFIG.STDOUT.write(f"Successfully added masses to system from {self.CONFIG.config['TOPOLOGY_FILE_PATH']}\n")
+                self.CONFIG.STDOUT.flush()
 
     def loadXTCGuarded(self):
 
@@ -3103,6 +3086,7 @@ class system():
         if self.RANK == 0:
             
             self.CONFIG.STDOUT.write(f"Loading {self.CONFIG.config['TRJ_FILE_PATH']}\n")
+            self.CONFIG.STDOUT.flush()
             import warnings
             warnings.filterwarnings('ignore', category=UserWarning, module='MDAnalysis.topology.guessers')
             self.UNIVERSE = mda.Universe(self.CONFIG.config['DATA_FILE_PATH'],self.CONFIG.config['TRJ_FILE_PATH'])
@@ -3145,11 +3129,11 @@ class system():
 
     def printProgress(self):
         if self.RANK == 0:
-            if self.CONFIG.configExists('CONSERVE_COORDINATION'):
-                #self.CONFIG.STDOUT.write(f'FRAMES ANALYZED: {self.STEP}    CLUSTERS EXTRACTED: {self.TOTAL_CLUSTERS_WRITTEN}/{self.TOTAL_CLUSTERS_TO_EXTRACT}, {self.TOTAL_REACTANTS_TO_WRITE_FOUND-self.TOTAL_CLUSTERS_WRITTEN} failed: {self.EXTRACT_DROP_STATS['TOTAL_WRITE_FAILED_OVER_EXTRACT_FREQ']}/{self.EXTRACT_DROP_STATS['TOTAL_WRITE_FAILED_INNER_NONCONSERVE']}/{self.EXTRACT_DROP_STATS['TOTAL_WRITE_FAILED_FIRSTOUTER_NONCONSERVE']}/{self.EXTRACT_DROP_STATS['TOTAL_WRITE_FAILED_FIRSTOUTER_NONSOLVENT']}/{self.EXTRACT_DROP_STATS['TOTAL_WRITE_FAILED_SECONDOUTER_UNDERCOORD']}    PROCESSING RATE: {self.PROCESSING_RATE} ns/day    PEAK MEMORY USE: {self.PEAK_MEMORY_USE} GB\n')
-                self.CONFIG.STDOUT.write(f"FRAME: {self.STEP} (0 indexed)    CLUSTERS EXTRACTED: {self.TOTAL_CLUSTERS_WRITTEN}/{self.TOTAL_CLUSTERS_TO_EXTRACT}    RATE: {self.PROCESSING_RATE} ns/day    PEAK MEM: {self.PEAK_MEMORY_USE} GB\n")
+            if self.TOTAL_CLUSTERS_TO_EXTRACT is None:
+                self.CONFIG.STDOUT.write(f"FRAME: {self.STEP} (0 indexed)    RATE: {self.PROCESSING_RATE} ns/day    PEAK MEM: {self.PEAK_MEMORY_USE} GB\n")
             else:
-                self.CONFIG.STDOUT.write(f"FRAME: {self.STEP} (0 indexed)    CLUSTERS EXTRACTED: {self.TOTAL_CLUSTERS_WRITTEN}/{self.TOTAL_CLUSTERS_TO_EXTRACT}    RATE: {self.PROCESSING_RATE} ns/day    PEAK MEM: {self.PEAK_MEMORY_USE} GB\n")
+                self.CONFIG.STDOUT.write(f"FRAME: {self.STEP} (0 indexed)    CLUSTERS EXTRACTED: {self.TOTAL_CLUSTERS_EXTRACTED}/{self.TOTAL_CLUSTERS_TO_EXTRACT}    RATE: {self.PROCESSING_RATE} ns/day    PEAK MEM: {self.PEAK_MEMORY_USE} GB\n")
+            self.CONFIG.STDOUT.flush()
 
     def run(self):
 
@@ -3166,20 +3150,26 @@ class system():
 
             self.reactantClustersWrapper()
             self.reactantGraph()
-            self.extractReactantClusters()
-            self.gatherClusterExtractionStats()
+
+            cluster_quota = self.getClusterQuota()
+
+            if cluster_quota:
+                self.gatherClusterExtractionMeta()
+                self.extractReactantClusters()
+                
             if (self.STEP * self.CONFIG.config['DUMP_FREQ'] % self.GRAPH_WRITE_TIMESTEP) == 0 and self.STEP != self.START_FRAME:
                 if self.CONFIG.config['CREATE_RXN_GRAPH']:
                     self.writeRxnNetwork()
-                if self.CONFIG.configExists('CLUSTERS_TO_EXTRACT') and self.CONFIG.config['CLUSTERS_TO_EXTRACT'] > 0:
+                if cluster_quota:
                     self.writeExtractionStatistics()
+
             self.calculateProcessingRate()
             self.calculateAllProcPeakMemUse()
             self.resetReactantSolvationShells()
 
             self.printProgress()
 
-            if not self.CONFIG.config['CREATE_RXN_GRAPH'] and self.allRankClustersExtracted():
+            if not self.CONFIG.config['CREATE_RXN_GRAPH'] and not self.getClusterQuota():
                 self.PASS = False
             else:
                 if self.CONFIG.config['SYSTEM_TYPE'] == 'lammps':
@@ -3203,11 +3193,12 @@ class system():
         
             self.initGROMACS()
 
+        self.makeElementSymbolList()
+
         second_check_params = ['DUMP_FREQ','FRAMES_TO_PROCESS','REACTANT','REACTION_SHELLS','CLUSTER_MOLECULES','PAIR_CUTOFFS','CREATE_RXN_GRAPH','WRITE_DIRECTORY','RUN_NAME','OUTPUT_TYPE','CLUSTERS_TO_EXTRACT','REACTANT_TO_PRINT','CONSERVE_COORDINATION','COARSEN_SOLVENT_RESIDUES','EXCLUDE_SOLVENT_RESIDUES','FILTER_REACTANTS_BY_Z','HBOND_TARGET','HBOND_DEV','SPECTATOR_TARGET','SPECTATOR_DEV','RESIDUE_DIELECTRICS','RESIDUE_CHARGES','QC_BASIS','QC_BASIS2','QC_PSEUDO','QC_METHOD','QC_PCM_METHOD','PROFILE','DEBUG']
         for param in second_check_params:
             self.checkConfiguration(param)
 
-        self.makeElementSymbolList()
         self.createReactantList()
         self.createDebugOutFiles()
 
@@ -3224,7 +3215,9 @@ class system():
         if self.CONFIG.config['CREATE_RXN_GRAPH']:
             self.writeRxnNetwork()
 
-        if self.CONFIG.configExists('CLUSTERS_TO_EXTRACT') and self.CONFIG.config['CLUSTERS_TO_EXTRACT'] > 0:
+        quota = self.getClusterQuota()
+
+        if quota is not None and quota >= 0:
             self.writeExtractionStatistics()
         
         #self.outputCheck() #temporary
@@ -3608,6 +3601,7 @@ class system():
 
         if self.RANK == 0:
             self.CONFIG.STDOUT.write(f"Reading reaction graph file ...\n")
+            self.CONFIG.STDOUT.flush()
 
         ligands,solvents = extractResidues(graph_file_name)
         all_residues = ligands | solvents
@@ -3699,6 +3693,7 @@ class system():
 
         if self.RANK == 0:
             self.CONFIG.STDOUT.write('\n')
+            self.CONFIG.STDOUT.flush()
 
     def graphAnalysis(self):
         
@@ -3710,6 +3705,7 @@ class system():
                 if self.RANK == 0:
                     self.CONFIG.STDOUT.write("------Coordination Numbers------\n")
                     self.CONFIG.STDOUT.write(f'{res}: {coord_string}\n\n')
+                    self.CONFIG.STDOUT.flush()
 
         if self.CONFIG.configExists('K_LIGAND'):
             residues_Ks = self.GRAPH.bindingProbability()
@@ -3724,6 +3720,7 @@ class system():
                 if self.RANK == 0:
                     self.CONFIG.STDOUT.write("------Association Constants------\n")
                     self.CONFIG.STDOUT.write(f'{res}: {Ks_string}\n\n')
+                    self.CONFIG.STDOUT.flush()
 
         if self.CONFIG.configExists('VIS_SUB_GRAPH_SIZE'):
             self.GRAPH.visuallizeGraph(self.CONFIG.config['VIS_SUB_GRAPH_SIZE'])
@@ -3771,6 +3768,7 @@ class rxnGraph():
                 raise mySystemError("Argument error in rxnNode(): Non-dictionary 'solvation_shells' list object provided to rxnNode(), the correct argument type is [{RES1:RES_NUM1,RES2:RES_NUM2,...},{RES1:RES_NUM1,...},...]")
             if len(solvation_shells) > self.num_solvation_shells:
                 self.CONFIG.STDOUT.write('Warning: Argument error in rxnNode(): input solvation_shells oversized, truncating\n')
+                self.CONFIG.STDOUT.flush()
                 solvation_shells = solvation_shells[:self.num_solvation_shells]
             if len(solvation_shells) < self.num_solvation_shells:
                 solvation_shells.extend([{} for _ in range(self.num_solvation_shells - len(solvation_shells))])
@@ -3783,6 +3781,7 @@ class rxnGraph():
                 if invalid_residues:
                     for res in invalid_residues:
                         self.CONFIG.STDOUT.write("Warning: Argument error in rxnNode(): Invalid dictionary residue key given, removing\n")
+                        self.CONFIG.STDOUT.flush()
                         shell.pop(res)
                 
                 if missing_defaults:
@@ -3808,6 +3807,7 @@ class rxnGraph():
                         raise mySystemError("Argument error in rxnNode(): Non-dictionary 'sol_counts' list object provided to rxnNode(), the correct argument type is [{SOL1:SOL_NUM,SOL2:SOL_NUM,...},{SOL1:SOL_NUM,...},...]")
                     if len(sol_counts) > self.num_solvation_shells:
                         self.CONFIG.STDOUT.write('Warning: Argument error in rxnNode(): input sol_counts oversized, truncating\n')
+                        self.CONFIG.STDOUT.flush()
                         sol_counts = sol_counts[:self.num_solvation_shells]
                     if len(sol_counts) < self.num_solvation_shells:
                         sol_counts.extend([{} for _ in range(self.num_solvation_shells - len(sol_counts))])
@@ -3818,6 +3818,7 @@ class rxnGraph():
 
                         if invalid_residues:
                             self.CONFIG.STDOUT.write("Warning: rxnNode() argument error. Invalid sol_counts residue(s) given, {invalid_residues}, removing\n")
+                            self.CONFIG.STDOUT.flush()
                             for res in invalid_residues:
                                 shell.pop(res)
                         
@@ -3847,6 +3848,7 @@ class rxnGraph():
 
             if shell_index < len(self.shells):
                 self.CONFIG.STDOUT.write("rxnNode.addShell() ERROR: Invalid index provided\n")
+                self.CONFIG.STDOUT.flush()
                 return
             elif shell_index == -1:
                 self.shells.append({})
@@ -3854,6 +3856,7 @@ class rxnGraph():
             for key in contents:
                 if key not in self.CONFIG.config['RESIDUE_LIST']:
                     self.CONFIG.STDOUT.write("Argument error in rxnNode.editShell: Invalid residue key given\n")
+                    self.CONFIG.STDOUT.flush()
                 else:
                     self.shells[shell_index][key] = contents[key]
 
@@ -4363,7 +4366,7 @@ class rxnGraph():
             G, 
             pos, 
             with_labels=False, 
-            node_color="green", 
+            node_color="skyblue", 
             node_size=node_sizes,
             width=edge_widths,
             edge_color="black", 
@@ -4801,7 +4804,8 @@ class configuration():
         if "SLURM_JOB_ID" in os.environ and self.RANK == 0:
             self.STDOUT = open(os.path.join(self.OUTPUTPATH,'out'),'w')
             self.STDERR = open(os.path.join(self.OUTPUTPATH,'err'),'w')
-            self.STDOUT.write(f'SLURM JOD ID: {os.environ["SLURM_JOB_ID"]}')
+            self.STDOUT.write(f'SLURM JOD ID: {os.environ["SLURM_JOB_ID"]}\n')
+            self.STDOUT.flush()
 
         if self.RANK == 0:
             self.CONFIGOUT = open(os.path.join(self.OUTPUTPATH,'config_'),'w')
@@ -4835,10 +4839,102 @@ class configuration():
             case 'meta':
                 self.METAOUT = open(os.path.join(self.OUTPUTPATH,'cluster_meta.md'),'w')
                 self.METAOUT.write(string)
+                self.METAOUT.flush()
             case 'graph':
                 pass
             case _:
                 raise configurationError(f'Error writing output: {string}')
+
+def parseQChemTotalEnergies(extension,dir='.'):
+    from pathlib import Path
+
+    ENERGY_REGEX = re.compile(r"Total energy\s*=\s*(-?\d+(?:\.\d+)?(?:[Ee][+-]?\d+)?)")
+
+    def parse_energy_from_file(file_path):
+        text = file_path.read_text(errors="replace")
+        matches = list(ENERGY_REGEX.finditer(text))
+        return float(matches[-1].group(1)) if matches else None
+
+
+    output_dir = Path(dir)
+    output_files = sorted(output_dir.glob(f"*.{extension}"))
+
+    final_energies = []
+    energy_files = []
+    failed_files = []
+
+    print('Searching directory for QChem output files...',flush=True)
+    for file_path in output_files:
+        energy = parse_energy_from_file(file_path)
+
+        if energy is None:
+            failed_files.append(file_path)
+        else:
+            final_energies.append(energy)
+            energy_files.append(file_path)
+
+    if failed_files:
+        print("No final Q-Chem energy found in:")
+        for file_path in failed_files:
+            print(f"  {file_path.name}")
+
+    final_energies = np.array(final_energies, dtype=float)
+
+    if final_energies.size == 0:
+        print("No Q-Chem energies found.")
+        return
+
+    mean = np.mean(final_energies)
+    std = np.std(final_energies)
+    u = std / np.sqrt(final_energies.size)
+
+    # Calculate running statistics relative to the first energy.  This preserves
+    # precision when absolute QM energies are much larger than their variation.
+    reference_energy = final_energies[0]
+    energy_offsets = final_energies - reference_energy
+    n = np.arange(1, final_energies.size + 1)
+
+    cumulative_offset_mean = np.cumsum(energy_offsets) / n
+    cumulative_mean = reference_energy + cumulative_offset_mean
+
+    cumulative_offset_squared_mean = np.cumsum(energy_offsets**2) / n
+    cumulative_std = np.sqrt(np.maximum(cumulative_offset_squared_mean - cumulative_offset_mean**2, 0.0,))
+    cumulative_u = cumulative_std / np.sqrt(n)
+
+    # Write total statistics.  Lines beginning with '#' are ignored by XMGrace.
+    total_output_file = output_dir / "energy_stat_total.txt"
+    total_lines = [
+        "# Q-Chem total-energy statistics",
+        "# [N] [mean_energy] [standard_deviation] [standard_uncertainty]",
+        (
+            f"{final_energies.size:d}\t{mean:.12f}\t"
+            f"{std:.12f}\t{u:.12f}"
+        ),
+    ]
+    total_output_file.write_text("\n".join(total_lines) + "\n", encoding="utf-8")
+
+
+    # Write cumulative statistics.
+    cumulative_output_file = output_dir / "energy_stat_cumulative.txt"
+    cumulative_lines = [
+        "# Cumulative Q-Chem total-energy statistics",
+        "# [file_number] [file_name] [file_final_energy] [cumulative_mean_energy] "
+        "[cumulative_standard_deviation] [cumulative_standard_uncertainty]",
+    ]
+
+    for index, (file_path, final_energy, running_mean, running_std, running_u) in enumerate(
+        zip(energy_files, final_energies, cumulative_mean, cumulative_std, cumulative_u),
+        start=1,
+    ):
+        cumulative_lines.append(
+            f"{index:d}\t{file_path.name}\t{final_energy:.12f}\t{running_mean:.12f}\t"
+            f"{running_std:.12f}\t{running_u:.12f}"
+        )
+
+    cumulative_output_file.write_text(
+        "\n".join(cumulative_lines) + "\n",
+        encoding="utf-8",
+    )
 
 def main():
     COMM = MPI.COMM_WORLD
@@ -4865,6 +4961,14 @@ def main():
     )
 
     group.add_argument(
+        '-p', '--parse_energy',
+        type=str,
+        nargs='+',
+        dest='parse_energy',
+        help='Parse QChem output file energies from a provided run directory: [output file extension] (target directory, default: . )'
+    )
+
+    group.add_argument(
         '-g', '--read_graph', 
         type=str, 
         dest='read_graph',
@@ -4876,6 +4980,17 @@ def main():
     if args.generate_input:
         config_manager = configuration()
         config_manager.writeFullInput()
+        exit()
+
+    if args.parse_energy:
+        if len(args.parse_energy) == 0:
+            raise Exception('Please provide an QChem output file extension, arguments are: [output file extension] (target directory, default: . )')
+        elif len(args.parse_energy) == 1:
+            parseQChemTotalEnergies(args.parse_energy[0])
+        elif len(args.parse_energy) == 2:
+            parseQChemTotalEnergies(args.parse_energy[0],args.parse_energy[1])
+        else:
+            raise Exception('Too many arguments for QChem energy parser, arguments are: [output file extension] (target directory, default: . )')
         exit()
     
     if not args.input_file_path:
