@@ -103,6 +103,8 @@ class system():
         self.NUM_REACTANTS = 0
         self.CUTOFF_TARGETS = None
 
+        #Residue names that are conserved by 
+        self.CONSERVED_RESIDUES_TYPES = []
         #Dynamic dictionary containing the count of each conserved residue within the current reactant cluster
         self.CURRENT_CONSERVED_RESIDUES_TARGETS = {}
         #Dynamic dictionary containing the count overage of each conserved residue within the current reactant cluster
@@ -129,15 +131,13 @@ class system():
         self.ALL_RANKS_GRAPH = rxnGraph(self.CONFIG)
 
         #Extraction variables --------------------------
-        #self.RANK_CLUSTERS_TO_EXTRACT = self.CONFIG.config['CLUSTERS_TO_EXTRACT'] #removed
-        #self.RANK_CLUSTERS_WRITTEN = 0 #removed
         #Rxn-graph object defining the coordination state to target for extraction
         self.REACTANT_TO_PRINT = None
         #User-requested cluster extraction quota
+        self.checkConfiguration('CLUSTERS_TO_EXTRACT')
         self.TOTAL_CLUSTERS_TO_EXTRACT = self.CONFIG.config['CLUSTERS_TO_EXTRACT']
-        #Across-rank cluster extraction count (self.TOTAL_CLUSTERS_EXTRACTED) and placeholder for count in previous frame (self.PREV_FRAME_TOTAL_CLUSTERS_EXTRACTED)
+        #Across-rank cluster extraction count (self.TOTAL_CLUSTERS_EXTRACTED)
         self.TOTAL_CLUSTERS_EXTRACTED = 0
-        self.PREV_FRAME_TOTAL_CLUSTERS_EXTRACTED = 0
         #Number of reactant inner-shell coordination states found that have the potential to be extracted (rank-based and across-rank total)
         self.RANK_REACTANTS_FOUND = 0
         self.TOTAL_REACTANTS_FOUND = 0
@@ -147,11 +147,6 @@ class system():
         self.CLUSTER_INDEX = 0
         #Cluster numbering label offset between ranks, e.g., Rank 0: self.TOTAL_CLUSTERS_EXTRACTED = 12 offset=0 (cluster_13,cluster_14,cluster_15), Rank1: self.TOTAL_CLUSTERS_EXTRACTED = 12 offset=3 (cluster_15,cluster_16,...), ...
         self.CLUSTER_WRITE_OFFSET = 0
-        
-        # if (self.TOTAL_CLUSTERS_TO_EXTRACT > 0) and (self.TOTAL_CLUSTERS_TO_EXTRACT != -1):
-        #     for rank in range(self.RANK):
-        #         self.CLUSTER_WRITE_OFFSET += ((self.TOTAL_CLUSTERS_TO_EXTRACT // self.NP) + int((self.TOTAL_CLUSTERS_TO_EXTRACT % self.NP) >= rank+1))
-        #     self.RANK_CLUSTERS_TO_EXTRACT = (self.TOTAL_CLUSTERS_TO_EXTRACT // self.NP) + int((self.TOTAL_CLUSTERS_TO_EXTRACT % self.NP) >= self.RANK+1) #removed
 
         #Writing/extraction coupling time constants (femtoseconds)
         self.EXTRACTION_TIMESTEP = 20000 #timestep for extracting clusters
@@ -532,7 +527,7 @@ class system():
                     raise mySystemError(f"Empty {parameter_name} given")
             case 'OUTPUT_TYPE':
                 if PARAMETER is None:
-                    if self.CONFIG.config['CLUSTERS_TO_EXTRACT'] is not None:
+                    if self.CONFIG.config['CLUSTERS_TO_EXTRACT'] is not None and self.CONFIG.config['CLUSTERS_TO_EXTRACT'] > 0:
                         raise configurationError(f"No '{parameter_name}' style provided to extract clusters to")
                     return
                 check_param = PARAMETER
@@ -548,15 +543,15 @@ class system():
                     raise configurationError(f"'{parameter_name}' outside valid range")
             case 'REACTANT_TO_PRINT':
                 if PARAMETER is None or PARAMETER == []:
-                    if self.CONFIG.configExists('CLUSTERS_TO_EXTRACT'):
+                    if self.getClusterQuota():
                         if self.RANK == 0:
                             raise mySystemError('No reactant state to extract defined\n')
                         exit()
-                else:
-                    if not self.CONFIG.configExists('CLUSTERS_TO_EXTRACT'):
-                        if self.RANK == 0:
-                            raise mySystemError(f"'CLUSTERS_TO_EXTRACT' is not defined\n")
-                        exit()
+                    return
+                if not self.CONFIG.configExists('CLUSTERS_TO_EXTRACT'):
+                    if self.RANK == 0:
+                        raise mySystemError(f"'CLUSTERS_TO_EXTRACT' is not defined\n")
+                    exit()
                 if len(PARAMETER) > self.CONFIG.config['REACTION_SHELLS']:
                     raise configurationError(f"Shell number in '{parameter_name}' exceeds the requested reactant shell number")
                 for _ in range(self.CONFIG.config['REACTION_SHELLS']-len(PARAMETER)):
@@ -590,10 +585,11 @@ class system():
                     if not isinstance(conserve_dict,dict):
                         raise configurationError(f"Non-dictionary '{parameter_name}' parameter encountered for '{residue}': '{conserve_dict}'")
                     for conserve_residue,number in conserve_dict.items():
+                        self.CONSERVED_RESIDUES_TYPES.append(conserve_residue)
                         if number < 0:
                             raise configurationError(f"Invalid conserved residue number encountered in '{parameter_name}' for '{residue}': '{number}'")
-                        if conserve_residue not in self.CONFIG.config['COARSEN_SOLVENT_RESIDUES']:
-                            raise configurationError(f"Non-'COARSEN_SOLVENT_RESIDUES' conserved residue encountered in '{parameter_name}' for '{residue}': '{conserve_residue}'")
+                        # if conserve_residue not in self.CONFIG.config['COARSEN_SOLVENT_RESIDUES']:
+                        #     raise configurationError(f"Non-'COARSEN_SOLVENT_RESIDUES' conserved residue encountered in '{parameter_name}' for '{residue}': '{conserve_residue}'")
                 if all_none:
                     self.CONFIG.STDOUT.write("WARNING: 'CONSERVE_COORDINATION' contains no coodination conservation instructions.\n")
                     self.CONFIG.STDOUT.flush()
@@ -619,7 +615,7 @@ class system():
                 set_coarsen = set(self.CONFIG.config['COARSEN_SOLVENT_RESIDUES']) if self.CONFIG.config['COARSEN_SOLVENT_RESIDUES'] is not None else set()
                 if not (set_exclude < set_coarsen):
                     self.CONFIG.config[parameter_name] = list(set_exclude & set_coarsen)
-                    raise mySystemError(f"WARNING: Some excluded residues in {parameter_name} are not contained within 'COARSEN_SOLVENT_RESIDUES'. Correcting...")
+                    raise mySystemError(f"WARNING: Some excluded residues in {parameter_name} are not contained within 'COARSEN_SOLVENT_RESIDUES'")
                 self.CONFIG.config[parameter_name] = list(set_exclude)
             case 'FILTER_REACTANTS_BY_Z':
                 if PARAMETER is None:
@@ -1514,7 +1510,6 @@ class system():
         return (self.TOTAL_CLUSTERS_TO_EXTRACT - self.TOTAL_CLUSTERS_EXTRACTED) if (self.TOTAL_CLUSTERS_TO_EXTRACT != -1 and self.TOTAL_CLUSTERS_TO_EXTRACT is not None) else (-1 if self.TOTAL_CLUSTERS_TO_EXTRACT == -1 else None)
 
     def gatherClusterExtractionMeta(self):
-        self.PREV_FRAME_TOTAL_CLUSTERS_EXTRACTED = self.TOTAL_CLUSTERS_EXTRACTED
         rank_quota = len(self.POTENTIAL_EXTRACTS) #Calculate this rank's number of potential cluster extractions
 
         #Creates send and recieve buffer space on each process for the cluster extraction counts, distributes the counts, and updates the total clusters written from the sum of the counts
@@ -1548,10 +1543,10 @@ class system():
         #Update rank cluster quota based on total quota and the number of clusters other ranks request to extract
         total_quota = self.getClusterQuota()
         all_rank_quota_sum = sum(all_rank_quota) #How many clusters have been found to extract
-        self.CLUSTER_WRITE_OFFSET = sum(all_rank_quota[:self.RANK]) #Number of clusters previous ranks are extracting
+        self.CLUSTER_WRITE_OFFSET = self.TOTAL_CLUSTERS_EXTRACTED + sum(all_rank_quota[:self.RANK]) #Cluster number offset for this rank = total clusters already extracted + number of clusters previous ranks are extracting
         if total_quota != -1 and all_rank_quota_sum > total_quota: #If the quota is not infinite and all_rank_quota_sum exceeds the remanining quota begin truncating
             alloted_rank_quota = max(total_quota - self.CLUSTER_WRITE_OFFSET,0) #Determine what this ranks quota is based on total quota and the quota's of previous ranks (0 if quota reached)
-            self.POTENTIAL_EXTRACTIONS = self.POTENTIAL_EXTRACTIONS[:min(rank_quota,alloted_rank_quota)] #Truncate potential cluster extraction list if quota is fully/partially reached
+            self.POTENTIAL_EXTRACTS = self.POTENTIAL_EXTRACTS[:min(rank_quota,alloted_rank_quota)] #Truncate potential cluster extraction list if quota is fully/partially reached
             all_rank_quota_sum = total_quota
 
         self.TOTAL_CLUSTERS_EXTRACTED += all_rank_quota_sum #Add the sum of the rank cluster quotas to the total extracted count (this number may be truncted from above, if so the total extracted count meets the quota)
@@ -1586,7 +1581,7 @@ class system():
         raise mySystemError(f"Unable to convert atom-type to element symbol: '{atom_type}'. Please provide 'ATOM_TYPE_LIST'")
 
     def getClusterOutputFile(self,extension):
-        return open(f"./{self.CONFIG.config['WRITE_DIRECTORY']}/{self.CONFIG.config['RUN_NAME']}/{self.CONFIG.config['RUN_NAME']}_{self.PREV_FRAME_TOTAL_CLUSTERS_EXTRACTED+self.CLUSTER_WRITE_OFFSET+self.CLUSTER_INDEX+1}.{extension}", "w")
+        return open(f"./{self.CONFIG.config['WRITE_DIRECTORY']}/{self.CONFIG.config['RUN_NAME']}/{self.CONFIG.config['RUN_NAME']}_{self.CLUSTER_WRITE_OFFSET+self.CLUSTER_INDEX+1}.{extension}", "w")
 
     def extractReactantClusters(self):                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      
         
@@ -1721,7 +1716,7 @@ class system():
         write += 'SOLVENT_METHOD PCM\t\t\t\t!Enable Polarizable Continuum Solvation\n'
 
         write += 'MOLDEN_FORMAT 1\t\t\t\t!Enable molden usage\n'
-        write += 'GUI 2\t\t\t\t!IQMOL compatable output style\n'
+        write += 'GUI 0\t\t\t\t!IQMOL compatable output style\n'
         write += 'PCM_PRINT 1\t\t\t\t!High verbosity to print atomic epsilon settings\n'
         write += '$end\n\n'
 
@@ -2267,7 +2262,7 @@ class system():
 
     def reactantGraph(self):
 
-        self.POTENTIAL_EXTRACTIONS = []
+        self.POTENTIAL_EXTRACTS = []
 
         for reactant_index in self.REACTANTS: #For each cluster...
 
@@ -2310,9 +2305,9 @@ class system():
                     
                     if (shell_num <= self.CONFIG.config['REACTION_SHELLS']):
                         #Update reactant with new shell and update SHELL for cases where the shell was previously incomplete
-                        SHELL = reactant.updateSolvationShells(shell_index,SHELL)
+                        SHELL.update(reactant.updateSolvationShells(shell_index,SHELL))
 
-                        shell_list = np.array(list(SHELL))
+                        shell_list = np.array(list(SHELL)) #Make criterion for this calculation, does not need to occur if the rxn_graph is not being made (easy) or if the current inner shell does not match the coordination state target (a little harder, but I've been wanting to implement this for a while)
                         shell_res_list = self.RESIDUES[shell_list]
                         ligand_mask = np.isin(shell_res_list,list(self.CONFIG.config['CONSERVE_COORDINATION'].keys()))
                         ligands_res_list = shell_res_list[ligand_mask]
@@ -2324,7 +2319,7 @@ class system():
                     match outer_shell_num:
                         case 0: #The shell # is now equal to that requested --> determine reactant coordination
                             self.calculateCoordination(reactant)
-                            LAST_SHELL_LIGANDS = set(shell_list[ligand_mask]) or None
+                            LAST_SHELL_LIGANDS = set(shell_list[ligand_mask]) or None #Make criterion for calculating this
                             
                             #If the cluster quota has not been reached check for new extractable clusters
                             if quota:
@@ -2345,6 +2340,8 @@ class system():
                                 
                                 if EXTRACT_SHELL is None and self.CONFIG.config['CREATE_RXN_GRAPH']: #If extraction fails at this step but a rxn graph is being made, reduce the coordination find request to only the last shell ligands 
                                     FIND_COORDINATION = LAST_SHELL_LIGANDS
+                                elif EXTRACT_SHELL is None and not self.CONFIG.config['CREATE_RXN_GRAPH']: #If extraction fails at this step but a rxn graph is NOT being made, end cluster creation
+                                    CONTINUE = False
                             elif self.CONFIG.config['CREATE_RXN_GRAPH']:
                                 FIND_COORDINATION = LAST_SHELL_LIGANDS
                             else:
@@ -2352,19 +2349,20 @@ class system():
                                 CONTINUE = False
                         case 1: #The shell # now contains the full outer shell or only the outer shells of each ligand
                             #Update reactant with new shell and update SHELL for cases where the shell was previously incomplete
-                            SHELL = reactant.updateSolvationShells(shell_index,SHELL)
-
+                            SHELL.update(reactant.updateSolvationShells(shell_index,SHELL))
+                            REM_OUTER_SHELL = SHELL
                             INNER_SHELLS = reactant.total_shells
+
                             if LAST_SHELL_LIGANDS is not None:
                                 LIGAND_FIRST_SHELL = {mol for ligand in LAST_SHELL_LIGANDS for mol in self.MOLECULES[ligand].solvation_shells[0]} - INNER_SHELLS
-                                REM_OUTER_SHELL = SHELL - LIGAND_FIRST_SHELL
+                                REM_OUTER_SHELL -= LIGAND_FIRST_SHELL
 
                                 if self.CONFIG.config['CREATE_RXN_GRAPH']:
                                     self.calculateOuterCoordination(reactant,LIGAND_FIRST_SHELL)
                                     if self.CONFIG.configExists('HBOND_TARGET'):
                                         self.countClusterWaterHBonds(reactant,extract_cluster=False,ligand_outer_shells=LIGAND_FIRST_SHELL)
 
-                            if not (extractable_cluster and time_to_extract and quota and EXTRACT_SHELL is not None):
+                            if not (extractable_cluster and time_to_extract and quota and EXTRACT_SHELL is not None): #Why is this not at the beginning of this case? check and move if no reason
                                 CONTINUE = False
 
                             if EXTRACT_SHELL is not None:
@@ -2378,7 +2376,7 @@ class system():
                                     FIND_COORDINATION = EXTRACT_SHELL
                         case 2:
                             #Update reactant with new shell and update SHELL for cases where the shell was previously incomplete
-                            SHELL = reactant.updateSolvationShells(shell_index,SHELL)
+                            SHELL.update(reactant.updateSolvationShells(shell_index,SHELL))
                             
                             if LAST_SHELL_LIGANDS is not None:
                                 LIGAND_SECOND_SHELL = {shell_2_mol for shell_1_mol in LIGAND_FIRST_SHELL for shell_2_mol in self.MOLECULES[shell_1_mol].solvation_shells[0]} - INNER_SHELLS - LIGAND_FIRST_SHELL
@@ -2396,7 +2394,7 @@ class system():
                                 CONTINUE = False
                         case 3:
                             #Update reactant with new shell and update SHELL for cases where the shell was previously incomplete
-                            SHELL = reactant.updateSolvationShells(shell_index,SHELL)
+                            SHELL.update(reactant.updateSolvationShells(shell_index,SHELL))
 
                             EXTRACT_SHELL = self.createExtractableCluster(reactant,shell_key='outer',shell=REM_OUTER_SHELL)
                             if EXTRACT_SHELL is None:
@@ -2409,12 +2407,12 @@ class system():
                                 FIND_COORDINATION = EXTRACT_SHELL #H-Bond analysis will not work with the above code uncommented, does not find (outer shell) - (outer_shell) H-bonds                        case 4:
                         case 4:    
                             #Update reactant second outer shell
-                            SHELL = reactant.updateSolvationShells(self.CONFIG.config['REACTION_SHELLS']+1,SHELL)
+                            SHELL.update(reactant.updateSolvationShells(self.CONFIG.config['REACTION_SHELLS']+1,SHELL))
 
                             CONTINUE = False
                 else:
                     #Update reactant with new shell
-                    SHELL = reactant.updateSolvationShells(shell_index,SHELL)
+                    SHELL.update(reactant.updateSolvationShells(shell_index,SHELL))
 
                     match outer_shell_num:
                         case 0: #The shell # is now equal to that requested --> determine reactant coordination
@@ -2444,9 +2442,8 @@ class system():
                 shell_num += 1
                 outer_shell_num += 1
 
-            #Filter clusters that obey H-Bonding statistics
             if reactant.extract_shells is not None:
-                #reactant.extract_shells.update(set(mol_list_view))
+                #Filter clusters that obey H-Bonding statistics
                 if self.CONFIG.configExists('HBOND_TARGET'):
                     self.countClusterWaterHBonds(reactant,extract_cluster=True)
                     hbonds_dev = reactant.extract_shells_hbonds - self.CONFIG.config['HBOND_TARGET']
@@ -2627,9 +2624,9 @@ class system():
     def resetCoordinationConservationDicts(self):
         self.CURRENT_CONSERVED_RESIDUES_TARGETS = {}
         self.CURRENT_CONSERVED_RESIDUES_COUNTS = {}
-        for solvent in self.CONFIG.config['COARSEN_SOLVENT_RESIDUES']:
-            self.CURRENT_CONSERVED_RESIDUES_TARGETS[solvent] = 0
-            self.CURRENT_CONSERVED_RESIDUES_COUNTS[solvent] = 0
+        for residue in self.CONSERVED_RESIDUES_TYPES:#self.CONFIG.config['COARSEN_SOLVENT_RESIDUES']:
+            self.CURRENT_CONSERVED_RESIDUES_TARGETS[residue] = 0
+            self.CURRENT_CONSERVED_RESIDUES_COUNTS[residue] = 0
 
     def updateCoordinationConservationTargets(self,specie_key:str):
         #Tally the number of residues requested to be conserved for this particular species
@@ -2648,14 +2645,9 @@ class system():
         if self.CURRENT_CONSERVED_RESIDUES_COUNTS.keys() != self.CURRENT_CONSERVED_RESIDUES_TARGETS.keys():
             self.EXTRACT_DROP_STATS['WRITE_FAILED_FIRSTOUTER_NONSOLVENT'] += 1
             return False
-        # zeros = True
         for specie,count in self.CURRENT_CONSERVED_RESIDUES_TARGETS.items():
             if self.CURRENT_CONSERVED_RESIDUES_COUNTS[specie] > count:
                 return False
-            # if self.CURRENT_CONSERVED_RESIDUES_COUNTS[specie] < count:
-            #     zeros = False
-        # if zeros:
-        #     return 0
         return True
 
     def peekCoordinationConservation(self,specie_key:str,found_count:int):
@@ -3129,7 +3121,7 @@ class system():
 
     def printProgress(self):
         if self.RANK == 0:
-            if self.TOTAL_CLUSTERS_TO_EXTRACT is None:
+            if self.TOTAL_CLUSTERS_TO_EXTRACT is None or self.TOTAL_CLUSTERS_TO_EXTRACT == 0:
                 self.CONFIG.STDOUT.write(f"FRAME: {self.STEP} (0 indexed)    RATE: {self.PROCESSING_RATE} ns/day    PEAK MEM: {self.PEAK_MEMORY_USE} GB\n")
             else:
                 self.CONFIG.STDOUT.write(f"FRAME: {self.STEP} (0 indexed)    CLUSTERS EXTRACTED: {self.TOTAL_CLUSTERS_EXTRACTED}/{self.TOTAL_CLUSTERS_TO_EXTRACT}    RATE: {self.PROCESSING_RATE} ns/day    PEAK MEM: {self.PEAK_MEMORY_USE} GB\n")
@@ -3181,7 +3173,7 @@ class system():
     def initialize(self):
 
         #Check initial configurations (these must be done one at a time because there is a subset of configuratons that must be checked at a later point)
-        first_check_params = ['SYSTEM_TYPE','DATA_FILE_PATH','TRJ_FILE_PATH','DUMP_FREQ','FRAMES_TO_PROCESS','REACTION_SHELLS','CLUSTER_MOLECULES','OUTPUT_TYPE','CLUSTERS_TO_EXTRACT']
+        first_check_params = ['SYSTEM_TYPE','DATA_FILE_PATH','TRJ_FILE_PATH','DUMP_FREQ','FRAMES_TO_PROCESS','REACTION_SHELLS','CLUSTER_MOLECULES','OUTPUT_TYPE']
         for param in first_check_params:
             self.checkConfiguration(param)
 
@@ -4056,7 +4048,7 @@ class rxnGraph():
         out.write(f'REACTION GRAPH for FRAMES: {start} - {end}\n\n')
         
         if self.nodeWeights:
-            out.write('--------REACTION NODES--------\n\nSyntax:\n[Node Contents e.g. [Shell 1] [Shell 2] ... ] [Probability]\n\nResidue syntax:\nCoarsened residues- RESIDUE(avg)\nNon-coarsened residues- RESIDUE:count\n\n')
+            out.write(f'--------REACTION NODES--------\n\nSyntax:\n[Node Contents e.g. [Shell 1] [Shell 2] ... ] [Probability]\n\nResidue syntax:\nCoarsened residues- RESIDUE(avg)\nNon-coarsened residues- RESIDUE:count\n\n')
 
             total_weight = sum(self.nodeWeights)
             sorted_indices = sorted(range(len(self.nodeWeights)), key=lambda k: self.nodeWeights[k], reverse=True)
@@ -4082,7 +4074,7 @@ class rxnGraph():
                 header_length = len(header) + gap_width
                 if header_length > content_length: max_lengths[i] = content_length = header_length
                 formatted_header.append(f"{header:<{content_length}}")
-            formatted_header.append('[Probability]\n\n')
+            formatted_header.append(f'[Probability ({total_weight})]\n\n')
             out.write(''.join(formatted_header))
 
             out.write('\n'.join([''.join([f"{sorted_nodes[i][j]:<{length}}" for j,length in enumerate(max_lengths)] + [f"{sorted_probabilities[i]} ({sorted_weights[i]})"]) for i in range(self.graphLen)]))
@@ -4248,11 +4240,9 @@ class rxnGraph():
         return graph_data
 
     def coordinationNumber(self):
-        total_node_weights = sum([node.weight for node in self.NODES])
+        total_node_weights = sum(self.nodeWeights)
 
-        shell_len = len(self.NODES[0].NON_COARSENED_RESIDUES) #fix - there's a better way to do this
-
-        coord_numbers = [{} for shell in range(shell_len)]
+        coord_numbers = [{} for shell in range(self.CONFIG.config['REACTION_SHELLS'])]
         for node in self.NODES:
             for shell_index,shell in enumerate(node.shells):
                 for res in shell:
@@ -4260,17 +4250,24 @@ class rxnGraph():
                         coord_numbers[shell_index][res] += shell[res] * (node.weight / total_node_weights)
                     else:
                         coord_numbers[shell_index][res] = shell[res] * (node.weight / total_node_weights)
+            for shell_index,shell in enumerate(node.solvent_counts):
+                for res in shell:
+                    if res in coord_numbers[shell_index]:
+                        coord_numbers[shell_index][res] += (shell[res] / node.weight) * (node.weight / total_node_weights)
+                    else:
+                        coord_numbers[shell_index][res] = (shell[res] / node.weight) * (node.weight / total_node_weights)
 
         return coord_numbers
 
     def bindingProbability(self):
 
         #Returns a dictionary containing the 1 - N order bound/unbound probability ratios for a given ligand to the reactant. E.g. {Res_type_1:(0.133,0.04),... }
-        #1st order = p(RL)/p(R)
-        #2nd order = p(RLL)/p(RL)
+        #1st order = N(RL)/N(R)
+        #2nd order = N(RLL)/N(RL)
+        #etc
 
-        residue_ratios = {res:[0] for res in self.NODES[0].NON_COARSENED_RESIDUES} #fix - there's a better way to do this
-        denominator = 0
+        residue_ratios = {res:[0] for res in self.NODES[0].NON_COARSENED_RESIDUES} #Create dictionary of possible ligand Kx arrays, fix - there's a better way to do this
+        denominator = 0 #Used to tabulate N(R)
 
         for node in self.NODES:
             bound_ligands = {(res,count) for res,count in node.shells[0].items() if count>0} #Explore only 1st shell binding
