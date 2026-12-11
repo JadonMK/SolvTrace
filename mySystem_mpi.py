@@ -210,18 +210,26 @@ class system():
             self.residue = None #Molecule type
 
             self.cluster = None #Molecular cluster formed around molecule
-            self.coordination = [{} for shell in range(self.CONFIG.config['REACTION_SHELLS'])]
-            self.solvation_shells = [] #Data structure describing solvation: [[firstshell],[secondshell],...]
+            
+            self.solvation_shells = [] #Molecule index data structure describing solvation: [{firstshell},{secondshell},...] e.g. [{3,6,13,4},{41,7,18}]
+            self.solvation_shells_residues = [None for shell in range(self.CONFIG.config['REACTION_SHELLS'])] #self.solvation_shells indexes converted to residues names [{firstshell},{secondshell},...] e.g. [{SOL,NIT,SOL},{SOL,SOL,SOL}]
+
             self.total_shells = None
-            self.extract_shells = None #Subset of solvation_shells, the portion of the solvation shells which may be extracted
+            
+            self.extract_shells = None #Subset of solvation_shells molecule indexes in a single set, the portion of the solvation shells which may be extracted
             self.extract_shells_hbonds = 0
+            
             self.atom_coordinations = {} #Dictionary storing molecular coordination for each atom index, {atom_index:set(molecule_index1,molecule_index2,...)} 
             self.atom_hbond_donation_atoms = {} #Molecule indexes donated hydrogen bonds from this molecule
+            
+            self.coordination = [{} for shell in range(self.CONFIG.config['REACTION_SHELLS'])] #Inner shell residue coordination [{firstshell},{secondshell},...] e.g. [{SOL:2,NIT:1},{SOL:3}]
+
             self.outer_shell = 0
 
             self.current = None #Current coordination state ref. to rxnGraph node, allows for reaction edges to be drawn simetaneously for all species traversing graph
             self.extract_wait_steps = 0 #Extraction timer, tracks the number of steps until extraction may occur again
             
+            #Used for fast determination of cluster coordination (might get moved into mySystem.clusterGraph())
             self.cluster_atoms = None
             self.cluster_mols = None
             self.atom_type_masks = None
@@ -264,8 +272,32 @@ class system():
                 return self.solvation_shells[shell_index]
             raise mySystemError('molecule.updateSolvationShells cannot take non-set or integer argument')
 
-        def resetSolvationShells(self):
+        def solvationShellToResidueList(self,reslist:np.ndarray,shell_index,return_list=False):
+            shell_list = np.fromiter(self.solvation_shells[shell_index], dtype=int, count=len(self.solvation_shells[shell_index]))
+            self.solvation_shells_residues[shell_index] = reslist[shell_list]
+            if return_list:
+                return shell_list
+
+        def updateCoordination(self,shell_index):
+            if self.solvation_shells_residues[shell_index] is None:
+                raise mySystemError('molecule cannot update coordination from empty residue list')
+            res, counts = np.unique(self.solvation_shells_residues[shell_index], return_counts=True)
+            self.coordination[shell_index] = dict(zip(res, counts))
+
+        def getCoordination(self,shell_index=None):
+            return self.coordination if (shell_index is None and len(self.coordination) != 0) else self.coordination[shell_index] if len(self.coordination[shell_index]) != 0 else None
+
+        def getResidueList(self,shell_index):
+            return None if len(self.solvation_shells_residues[shell_index]) == 0 else self.solvation_shells_residues[shell_index]
+
+        def resetShells(self):
             for shell in self.solvation_shells:
+                shell.clear()
+
+            for shell in self.solvation_shells_residues:
+                shell = None
+
+            for shell in self.coordination:
                 shell.clear()
 
             for atom_key in self.atom_coordinations:
@@ -570,8 +602,6 @@ class system():
                     for residue in self.CONFIG.config['RESIDUE_LIST']:
                         shell.setdefault(residue,0)
                 self.REACTANT_TO_PRINT = self.GRAPH.rxnNode(configuration=self.CONFIG,solvation_shells=self.CONFIG.config['REACTANT_TO_PRINT'])
-                #if self.RANK == 0:
-                    #self.CONFIG.STDOUT.write(f"REACTANT TO PRINT: {self.REACTANT_TO_PRINT}\n")
             case 'CONSERVE_COORDINATION':
                 if PARAMETER is None or PARAMETER == {}:
                     return
@@ -2243,19 +2273,10 @@ class system():
             #Update non-reactant molecule solvation_shells
             if current_molecule_index != reactant.index:
                 current_molecule.updateSolvationShells(0,CURRENT_MOL_SHELL)
-                # solvation_shells = current_molecule.solvation_shells
-                # if solvation_shells == []:
-                #    solvation_shells.append(set())
-                # current_molecule.solvation_shells[0].update(CURRENT_MOL_SHELL)
 
             #Conversely, add index of current central molecule to the first solvation shells of the identified coordinated species
             for molecule_index in CURRENT_MOL_SHELL:
                 self.MOLECULES[molecule_index].updateSolvationShells(0,current_molecule_index)
-                # molecule = self.MOLECULES[molecule_index]
-                # solvation_shells = molecule.solvation_shells
-                # if solvation_shells == []:
-                #    solvation_shells.append(set())
-                # solvation_shells[0].add(current_molecule_index)
             
         self.calculateLocalPeakMemUse()
         return NEW_SHELL
@@ -2301,29 +2322,40 @@ class system():
                 if FIND_COORDINATION is not None:
                     SHELL = self.clusterGraph(reactant,FIND_COORDINATION)
 
-                if self.CONFIG.configExists('CONSERVE_COORDINATION'):
-                    
-                    if (shell_num <= self.CONFIG.config['REACTION_SHELLS']):
-                        #Update reactant with new shell and update SHELL for cases where the shell was previously incomplete
-                        SHELL.update(reactant.updateSolvationShells(shell_index,SHELL))
+                if outer_shell_num < 3: #Update reactant with new shell and update SHELL for cases where the shell was previously incomplete
+                    SHELL.update(reactant.updateSolvationShells(shell_index,SHELL))
 
-                        shell_list = np.array(list(SHELL)) #Make criterion for this calculation, does not need to occur if the rxn_graph is not being made (easy) or if the current inner shell does not match the coordination state target (a little harder, but I've been wanting to implement this for a while)
-                        shell_res_list = self.RESIDUES[shell_list]
-                        ligand_mask = np.isin(shell_res_list,list(self.CONFIG.config['CONSERVE_COORDINATION'].keys()))
-                        ligands_res_list = shell_res_list[ligand_mask]
-                        for l in ligands_res_list:
-                            self.updateCoordinationConservationTargets(l)
+                if (shell_num <= self.CONFIG.config['REACTION_SHELLS']): #Determine current coordination state and if cluster == target
+                    shell_list = reactant.solvationShellToResidueList(self.RESIDUES,shell_index,return_list=True)
+                    reactant.updateCoordination(shell_index)
+                    coordination_state = reactant.getCoordination()
+                    extractable_cluster = (coordination_state == self.REACTANT_TO_PRINT)
+
+                    if not extractable_cluster and not self.CONFIG.config['CREATE_RXN_GRAPH']: #If the current cluster composition (at any shell #) mismatches the target and no graph is requested then exit the shell building loop
+                        CONTINUE = False
+
+                if CONTINUE and self.CONFIG.configExists('CONSERVE_COORDINATION'):
+                    if extractable_cluster and (shell_num <= self.CONFIG.config['REACTION_SHELLS']):
+                        shell_res_list = reactant.getResidueList(shell_index) #Make criterion for this calculation, does not need to occur if the rxn_graph is not being made (easy) or if the current inner shell does not match the coordination state target (a little harder, but I've been wanting to implement this for a while)
+                        ligand_mask = np.isin(shell_res_list,list(self.CONFIG.config['CONSERVE_COORDINATION'].keys())) 
+                        ligands_list = shell_list[ligand_mask]
+
+                        shell_coordination = coordination_state[shell_index]
+                        if ligands_list.size > 0:
+                            for res in (shell_coordination.keys() & self.CONFIG.config['CONSERVE_COORDINATION'].keys()):
+                                self.updateCoordinationConservationTargets(res,shell_coordination[res]) #Update conserved residue dict for each ligand in current coordination shell
 
                         FIND_COORDINATION = SHELL
 
                     match outer_shell_num:
                         case 0: #The shell # is now equal to that requested --> determine reactant coordination
-                            self.calculateCoordination(reactant)
-                            LAST_SHELL_LIGANDS = set(shell_list[ligand_mask]) or None #Make criterion for calculating this
+                            if self.CONFIG.config['CREATE_RXN_GRAPH']:
+                                self.updateGraph(reactant)
+
+                            LAST_SHELL_LIGANDS = SHELL.intersection(ligands_list) or None #Isolate ligand indexes as set (slightly faster than set(ligands_list))
                             
                             #If the cluster quota has not been reached check for new extractable clusters
                             if quota:
-                                extractable_cluster = (reactant.current == self.REACTANT_TO_PRINT)
                                 if extractable_cluster:
                                     self.RANK_REACTANTS_FOUND += 1
                                     time_to_extract = self.updateReactantExtractClock(reactant)
@@ -2348,8 +2380,6 @@ class system():
                                 FIND_COORDINATION = None
                                 CONTINUE = False
                         case 1: #The shell # now contains the full outer shell or only the outer shells of each ligand
-                            #Update reactant with new shell and update SHELL for cases where the shell was previously incomplete
-                            SHELL.update(reactant.updateSolvationShells(shell_index,SHELL))
                             REM_OUTER_SHELL = SHELL
                             INNER_SHELLS = reactant.total_shells
 
@@ -2374,10 +2404,7 @@ class system():
                                     CONTINUE = False
                                 else:
                                     FIND_COORDINATION = EXTRACT_SHELL
-                        case 2:
-                            #Update reactant with new shell and update SHELL for cases where the shell was previously incomplete
-                            SHELL.update(reactant.updateSolvationShells(shell_index,SHELL))
-                            
+                        case 2: #The shell # now contains the second outer shells of each ligand
                             if LAST_SHELL_LIGANDS is not None:
                                 LIGAND_SECOND_SHELL = {shell_2_mol for shell_1_mol in LIGAND_FIRST_SHELL for shell_2_mol in self.MOLECULES[shell_1_mol].solvation_shells[0]} - INNER_SHELLS - LIGAND_FIRST_SHELL
                                 REM_OUTER_SHELL -= LIGAND_SECOND_SHELL
@@ -2393,9 +2420,8 @@ class system():
                             else:
                                 CONTINUE = False
                         case 3:
-                            #Update reactant with new shell and update SHELL for cases where the shell was previously incomplete
-                            SHELL.update(reactant.updateSolvationShells(shell_index,SHELL))
-
+                            #Update reactant outer shell
+                            SHELL.update(reactant.updateSolvationShells(self.CONFIG.config['REACTION_SHELLS'],SHELL))
                             EXTRACT_SHELL = self.createExtractableCluster(reactant,shell_key='outer',shell=REM_OUTER_SHELL)
                             if EXTRACT_SHELL is None:
                                 CONTINUE = False
@@ -2405,20 +2431,16 @@ class system():
                                 # else:
                                 #     FIND_COORDINATION = None
                                 FIND_COORDINATION = EXTRACT_SHELL #H-Bond analysis will not work with the above code uncommented, does not find (outer shell) - (outer_shell) H-bonds                        case 4:
-                        case 4:    
+                        case 4: 
                             #Update reactant second outer shell
-                            SHELL.update(reactant.updateSolvationShells(self.CONFIG.config['REACTION_SHELLS']+1,SHELL))
-
+                            SHELL.update(reactant.updateSolvationShells(self.CONFIG.config['REACTION_SHELLS']+1,SHELL))   
                             CONTINUE = False
-                else:
-                    #Update reactant with new shell
-                    SHELL.update(reactant.updateSolvationShells(shell_index,SHELL))
-
+                elif CONTINUE:
                     match outer_shell_num:
                         case 0: #The shell # is now equal to that requested --> determine reactant coordination
-                            self.calculateCoordination(reactant)
+                            if self.CONFIG.config['CREATE_RXN_GRAPH']:
+                                self.updateGraph(reactant)
                             if quota:
-                                extractable_cluster = (reactant.coordination == self.CONFIG.config['REACTANT_TO_PRINT']) #self.REACTANT_TO_PRINT)
                                 if extractable_cluster:
                                     self.RANK_REACTANTS_FOUND += 1
                                     time_to_extract = self.updateReactantExtractClock(reactant)
@@ -2477,8 +2499,8 @@ class system():
             for shell in reactant.solvation_shells:
                 for molecule_index in shell:
                     if molecule_index not in self.REACTANTS:
-                        self.MOLECULES[molecule_index].resetSolvationShells()
-            reactant.resetSolvationShells()
+                        self.MOLECULES[molecule_index].resetShells()
+            reactant.resetShells()
 
     def waterHBond(self, donor_molecule:molecule, H_donor_index:int, acceptor_molecule_index:int, acceptor_atom_index:int, h_bond_radius:float):
 
@@ -2581,31 +2603,19 @@ class system():
 
             setMoleculeAtomsDielectric(molecule)
 
-    def calculateCoordination(self,reactant:molecule):
+    def updateGraph(self,reactant:molecule):
 
         graphCoord = []
 
         #Determine coordination from the residue types of the molecules in the reactants solvation shells
-        for shell_index,shell in enumerate(reactant.solvation_shells[:self.CONFIG.config['REACTION_SHELLS']]):
+        for shell_index in range(self.CONFIG.config['REACTION_SHELLS']):
 
-            coordination = {}
-            coordination_for_graph = {}
+            coordination = reactant.getCoordination(shell_index).copy()
 
-            clusterResidues = self.RESIDUES[list(shell)]
-
-            for residue in self.CONFIG.config['RESIDUE_LIST']:
-                res_num = sum(clusterResidues == residue)
-                coordination[residue] = res_num
-                coordination_for_graph[residue] = res_num
-
-            reactant.coordination[shell_index] = coordination
-            graphCoord.append(coordination_for_graph)
+            graphCoord.append(coordination)
 
         temp = self.GRAPH.rxnNode(configuration=self.CONFIG,solvation_shells=graphCoord)
-        if self.CONFIG.config['CREATE_RXN_GRAPH']:
-            reactant.current = self.GRAPH.updateGraph(temp, reactant.current)
-        else:
-            reactant.current = temp
+        reactant.current = self.GRAPH.updateGraph(temp, reactant.current)
 
     def calculateOuterCoordination(self,reactant:molecule,outer_shell:set):
 
@@ -2617,7 +2627,7 @@ class system():
         outer_shell_composition = {residue:sum(clusterResidues == residue) for residue in self.CONFIG.config['RESIDUE_LIST']}
 
         #Temporary
-        reactant.outer_shell = {residue:sum(clusterResidues == residue) for residue in self.CONFIG.config['RESIDUE_LIST']}#sum([self.CONFIG.config['RESIDUE_CHARGES'][residue] * count for residue,count in outer_shell_composition.items()])
+        #reactant.outer_shell = {residue:sum(clusterResidues == residue) for residue in self.CONFIG.config['RESIDUE_LIST']}#sum([self.CONFIG.config['RESIDUE_CHARGES'][residue] * count for residue,count in outer_shell_composition.items()])
 
         reactant.current.updateOuterShell(outer_shell_composition)
 
@@ -2628,11 +2638,12 @@ class system():
             self.CURRENT_CONSERVED_RESIDUES_TARGETS[residue] = 0
             self.CURRENT_CONSERVED_RESIDUES_COUNTS[residue] = 0
 
-    def updateCoordinationConservationTargets(self,specie_key:str):
+    def updateCoordinationConservationTargets(self,specie_key:str,count:int=1):
         #Tally the number of residues requested to be conserved for this particular species
-        if self.CONFIG.config['CONSERVE_COORDINATION'][specie_key] is not None:
-            for conserved_res in self.CONFIG.config['CONSERVE_COORDINATION'][specie_key]:
-                self.CURRENT_CONSERVED_RESIDUES_TARGETS[conserved_res] += self.CONFIG.config['CONSERVE_COORDINATION'][specie_key][conserved_res]
+        if self.CONFIG.config['CONSERVE_COORDINATION'][specie_key] is None:
+            return
+        for conserved_res in self.CONFIG.config['CONSERVE_COORDINATION'][specie_key]:
+            self.CURRENT_CONSERVED_RESIDUES_TARGETS[conserved_res] += self.CONFIG.config['CONSERVE_COORDINATION'][specie_key][conserved_res] * count
     
     def updateCoordinationConservationCounts(self,specie_key:str,found_count:int):
         #Update the residue counts for the current reactant
@@ -2672,14 +2683,13 @@ class system():
             NEW_SHELL = shell
         
         if self.CONFIG.configExists('CONSERVE_COORDINATION'):                                                                                                  
-
             if shell_key == 'inner':
                 #For each residue whose composition must be conserved check for conservation
-                for shell in NEW_SHELL:
-                    for conserved_res in self.CURRENT_CONSERVED_RESIDUES_TARGETS:
-                        #Calculate the difference between the conserved residue number and the actual
-                        res_counts = sum(self.RESIDUES[list(shell)] == conserved_res)
-                        self.updateCoordinationConservationCounts(conserved_res,res_counts)
+                coordination_state = reactant.getCoordination()
+                for shell in coordination_state:
+                    for res,count in shell:
+                        self.updateCoordinationConservationCounts(res,count)
+                    #Calculate the difference between the conserved residue number and the actual
                     if not self.checkCoordinationConservation():
                         self.updateReactantExtractClock(reactant,zero=True)
                         self.calculateLocalPeakMemUse()
@@ -2742,8 +2752,8 @@ class system():
                             self.updateCoordinationConservationCounts(residue_type,len(mol_list_view))
                             NEW_SHELL = NEW_SHELL - popped_set
         else:
-            for shell in NEW_SHELL:
-                if any(np.isin(self.ATOMTYPES[list(shell)],self.CONFIG.config['EXCLUDE_SOLVENT_RESIDUES'])) > 0:
+            for shell_index,shell in NEW_SHELL:
+                if any(np.isin(reactant.getResidueList(shell_index),self.CONFIG.config['EXCLUDE_SOLVENT_RESIDUES'])) > 0:
                     self.updateReactantExtractClock(reactant,zero=True)
                     self.calculateLocalPeakMemUse()
                     reactant.extract_shells = None
@@ -2759,47 +2769,47 @@ class system():
         return NEW_SHELL
 
     def writeCoordination(self,reactant,outfile=None):
+        pass
+        # reactant_atoms = ' '.join([str(atom) for atom in reactant.atoms])
+
+        # if outfile is None:
+        #     outfile = self.debugOutFiles[reactant.index]
         
-        reactant_atoms = ' '.join([str(atom) for atom in reactant.atoms])
+        # write = ''
 
-        if outfile is None:
-            outfile = self.debugOutFiles[reactant.index]
-        
-        write = ''
+        # #write = f"[TIMESTEP]\n{self.TIMESTEP}\n\n"
 
-        #write = f"[TIMESTEP]\n{self.TIMESTEP}\n\n"
+        # #write += f"[COORDINATION NUMBERS]\n"
 
-        #write += f"[COORDINATION NUMBERS]\n"
+        # # for shell_index,shell in enumerate(reactant.coordination):
+        # #     write += f"[Shell #]\n{shell_index+1}\n[RES] [COORDINATION NUMBER]\n"
+        # #     for res,coordination in shell.items():
+        # #         write += f"{res} {coordination}\n"
+        # #     write += '\n'
 
-        # for shell_index,shell in enumerate(reactant.coordination):
-        #     write += f"[Shell #]\n{shell_index+1}\n[RES] [COORDINATION NUMBER]\n"
-        #     for res,coordination in shell.items():
-        #         write += f"{res} {coordination}\n"
-        #     write += '\n'
+        # #rremove
+        # write += f"{reactant.coordination[0]['SOL']} {reactant.coordination[1]['SOL']}\n"
 
-        #rremove
-        write += f"{reactant.coordination[0]['SOL']} {reactant.coordination[1]['SOL']}\n"
+        # # write += f"[SOLVATION SHELLS]\n[Shell 0] {reactant_atoms}\n"
 
-        # write += f"[SOLVATION SHELLS]\n[Shell 0] {reactant_atoms}\n"
+        # # for shell_index, shell in enumerate(reactant.solvation_shells[:self.CONFIG.config['REACTION_SHELLS']]):
+        # #     write += f"[Shell {shell_index+1}] "
+        # #     for molecule_index in shell:
+        # #         molecule = self.MOLECULES[molecule_index]
+        # #         write += ' '.join([str(atom) for atom in molecule.atoms]) + ' '
+        # #     write += '\n'
+        # # write += '\n'
 
-        # for shell_index, shell in enumerate(reactant.solvation_shells[:self.CONFIG.config['REACTION_SHELLS']]):
-        #     write += f"[Shell {shell_index+1}] "
-        #     for molecule_index in shell:
-        #         molecule = self.MOLECULES[molecule_index]
-        #         write += ' '.join([str(atom) for atom in molecule.atoms]) + ' '
-        #     write += '\n'
-        # write += '\n'
+        # # write += f"[CLUSTER]\n"
 
-        # write += f"[CLUSTER]\n"
+        # # for molecule_index in reactant.cluster:
+        # #     molecule = self.MOLECULES[molecule_index]
+        # #     for atom_index in molecule.atoms:
+        # #         write += f"{atom_index} "
 
-        # for molecule_index in reactant.cluster:
-        #     molecule = self.MOLECULES[molecule_index]
-        #     for atom_index in molecule.atoms:
-        #         write += f"{atom_index} "
+        # #write += '\n\n'
 
-        #write += '\n\n'
-
-        outfile.write(write)
+        # outfile.write(write)
 
     def writeRxnNetwork(self):
 
@@ -3700,7 +3710,8 @@ class system():
                     self.CONFIG.STDOUT.flush()
 
         if self.CONFIG.configExists('K_LIGAND'):
-            residues_Ks = self.GRAPH.bindingProbability()
+            #residues_Ks = self.GRAPH.bindingProbability()
+            residues_Ks = self.GRAPH.fromSecondShellBindingProbability()
 
             for res_index in range(len(self.CONFIG.config['K_LIGAND'])):
                 res = self.CONFIG.config['K_LIGAND'][res_index]
@@ -3743,7 +3754,6 @@ class rxnGraph():
             self.hbond_count = 0
 
             if nodeStringList:
-                #self.shells,self.solvent_counts,self.outer_shell_counts,self.weight = self.str_list_to_node(nodeStringList)
                 self.weight,solvation_shells,sol_counts,outer_shell = self.str_list_to_node(nodeStringList)
 
             self.RESIDUES = sorted(self.CONFIG.config['RESIDUE_LIST'].keys())
@@ -3853,9 +3863,11 @@ class rxnGraph():
                     self.shells[shell_index][key] = contents[key]
 
         def __eq__(self,other):
-            if not isinstance(other,rxnGraph.rxnNode):
-                return False
-            return self.shells == other.shells
+            if isinstance(other,rxnGraph.rxnNode):
+                return self.shells == other.shells
+            if isinstance(other,list): #and all(isinstance(element,dict) for element in other):
+                return all(self.shells[shell_index] == {res: shell.get(res,0) for res in self.NON_COARSENED_RESIDUES} for shell_index,shell in enumerate(other) if shell)
+            return False
 
         def shell_strings(self):
             #Returns a string (unique for each unique node) containing the residue numbers (and solvent averages if enabled) in each shell
@@ -4262,8 +4274,8 @@ class rxnGraph():
     def bindingProbability(self):
 
         #Returns a dictionary containing the 1 - N order bound/unbound probability ratios for a given ligand to the reactant. E.g. {Res_type_1:(0.133,0.04),... }
-        #1st order = N(RL)/N(R)
-        #2nd order = N(RLL)/N(RL)
+        #1st order = N(R(L))/N(R())
+        #2nd order = N(R(L2))/N(R(L))
         #etc
 
         residue_ratios = {res:[0] for res in self.NODES[0].NON_COARSENED_RESIDUES} #Create dictionary of possible ligand Kx arrays, fix - there's a better way to do this
@@ -4278,10 +4290,43 @@ class rxnGraph():
                 
                 residue_ratios[res][count] += node.weight
             elif len(bound_ligands) == 0:
+
                 denominator += node.weight
 
         for ratios in residue_ratios.values():
             ratios[0] = denominator
+
+        return {res: [residue_ratios[res][n] / residue_ratios[res][n-1] if residue_ratios[res][n] != 0 and residue_ratios[res][n-1] != 0 else 0 for n in range(1, len(ratios))] if len(ratios) > 1 else None for res, ratios in residue_ratios.items()}
+
+    def fromSecondShellBindingProbability(self):
+
+        #Returns a dictionary containing the 1 - N order bound/unbound probability ratios for a given ligand to the reactant. E.g. {Res_type_1:(0.133,0.04),... } 
+        # ... where the K1 unbound state must contain that ligand in the second shell
+        # This is intended to correct binding ratios for binding occuring at interfaces where the predicted 
+        # quantity of unbound reactant is dependent on the size of the definition of the interfacial region
+        #1st order = N(R(L)(X))/N(R()(L)) (corrected)
+        #2nd order = N(R(L2))/N(R(L))
+        #etc
+
+        residue_ratios = {res:[0] for res in self.NODES[0].NON_COARSENED_RESIDUES} #Create dictionary of possible ligand Kx arrays, fix - there's a better way to do this
+        denominators = {res:0 for res in self.NODES[0].NON_COARSENED_RESIDUES} #Used to tabulate N(R)
+
+        for node in self.NODES:
+            bound_ligands = {(res,count) for res,count in node.shells[0].items() if count>0} #Explore only 1st shell binding
+            if len(bound_ligands) == 1:
+                res,count = bound_ligands.pop()
+                
+                residue_ratios[res].extend([0 for _ in range(count+1-len(residue_ratios[res]))])
+                
+                residue_ratios[res][count] += node.weight
+            elif len(bound_ligands) == 0:
+
+                for res,count in node.shells[1].items():
+                    if count > 0: #Ligand found 1 solvation shell away from binding
+                        denominators[res] += node.weight
+
+        for res,ratio in residue_ratios.items():
+            ratio[0] = denominators[res]
 
         return {res: [residue_ratios[res][n] / residue_ratios[res][n-1] if residue_ratios[res][n] != 0 and residue_ratios[res][n-1] != 0 else 0 for n in range(1, len(ratios))] if len(ratios) > 1 else None for res, ratios in residue_ratios.items()}
 
